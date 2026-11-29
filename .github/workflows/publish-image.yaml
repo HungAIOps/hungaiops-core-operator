@@ -10,16 +10,8 @@ on:
         description: Git ref, branch, or commit to build
         required: false
         type: string
-      channel:
-        description: Prerelease channel when no image tag is specified
-        required: true
-        default: develop
-        type: choice
-        options:
-          - develop
-          - temporary
       image_tag:
-        description: Optional image tag to publish
+        description: Optional image tag; defaults to the VERSION file
         required: false
         type: string
 
@@ -48,20 +40,17 @@ jobs:
       - name: Determine image tag
         id: tag
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          TAG_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.image_tag }}
-          CHANNEL: ${{ inputs.channel }}
-          RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            tag="$TAG_NAME"
-          elif [[ -n "$INPUT_TAG" ]]; then
+          if [[ -n "$INPUT_TAG" ]]; then
             tag="$INPUT_TAG"
           else
-            short_sha="$(git rev-parse --short=7 HEAD)"
-            tag="0.0.0-${CHANNEL}.${RUN_NUMBER}-${short_sha}"
+            if [[ ! -f VERSION ]]; then
+              echo "VERSION file not found and no custom image tag was provided" >&2
+              exit 1
+            fi
+            tag="$(cat VERSION)"
           fi
 
           if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then

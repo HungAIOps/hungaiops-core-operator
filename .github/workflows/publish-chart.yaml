@@ -49,8 +49,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           TAG_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.chart_version }}
-          CHANNEL: ${{ inputs.channel }}
-          RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "push" ]]; then
@@ -58,10 +56,14 @@ jobs:
           elif [[ -n "$INPUT_VERSION" ]]; then
             version="$INPUT_VERSION"
           else
-            short_sha="$(git rev-parse --short=7 HEAD)"
-            version="0.0.0-${CHANNEL}.${RUN_NUMBER}+${short_sha}"
+            version="$(helm show chart "$CHART_PATH" | awk -F ': ' '$1 == "version" { print $2 }' | tr -d '"'"'"' ')"
+            if [[ -z "$version" ]]; then
+              echo "Could not read version from $CHART_PATH/Chart.yaml" >&2
+              exit 1
+            fi
           fi
 
+          echo "Using chart version: $version"
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
       - name: Validate OCI chart name
