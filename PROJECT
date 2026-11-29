@@ -6,6 +6,12 @@ projectName: rca-operator
 repo: github.com/example/rca-operator
 resources:
 - group: logging
+  kind: VectorTargetConfig
+  version: v1alpha1
+  namespaced: true
+  path: api/logging/v1alpha1
+  controller: true
+- group: logging
   kind: VectorPipeline
   version: v1alpha1
   namespaced: true

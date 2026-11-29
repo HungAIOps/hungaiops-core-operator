@@ -5,14 +5,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// VectorTarget identifies a DaemonSet managed by the operator.
-type VectorTarget struct {
-	// +kubebuilder:validation:MinLength=1
-	Namespace string `json:"namespace"`
-	// +kubebuilder:validation:MinLength=1
-	Name string `json:"name"`
-}
-
 // PipelineSelector limits the logs to which a pipeline applies.
 type PipelineSelector struct {
 	// Labels are exact Kubernetes log-record label matches.
@@ -44,14 +36,20 @@ type VectorSink struct {
 	Config runtime.RawExtension `json:"config"`
 }
 
-// VectorPipelineSpec defines ordered processing components for selected targets.
+// VectorTargetConfigReference identifies the configuration used by a pipeline.
+type VectorTargetConfigReference struct {
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// Namespace defaults to the VectorPipeline namespace.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Namespace string `json:"namespace,omitempty"`
+}
+
+// VectorPipelineSpec defines processing components for one target configuration.
 type VectorPipelineSpec struct {
-	// Targets is required in phase 1. targetSelector is intentionally deferred.
-	// +kubebuilder:validation:MinItems=1
-	// +listType=map
-	// +listMapKey=namespace
-	// +listMapKey=name
-	Targets []VectorTarget `json:"targets"`
+	// TargetConfigRef identifies the VectorTargetConfig used by this pipeline.
+	TargetConfigRef VectorTargetConfigReference `json:"targetConfigRef"`
 	// Priority controls merge order. Lower values are applied first.
 	// +kubebuilder:default=100
 	Priority int32 `json:"priority,omitempty"`
@@ -65,27 +63,10 @@ type VectorPipelineSpec struct {
 	Sinks []VectorSink `json:"sinks,omitempty"`
 }
 
-// VectorPipelineTargetStatus reports this pipeline's state for one DaemonSet.
-type VectorPipelineTargetStatus struct {
-	Namespace         string             `json:"namespace"`
-	Name              string             `json:"name"`
-	Conditions        []metav1.Condition `json:"conditions,omitempty"`
-	AppliedConfigHash string             `json:"appliedConfigHash,omitempty"`
-	LastAppliedTime   *metav1.Time       `json:"lastAppliedTime,omitempty"`
-	LastReloadTime    *metav1.Time       `json:"lastReloadTime,omitempty"`
-	ReadyPods         int32              `json:"readyPods,omitempty"`
-	DesiredPods       int32              `json:"desiredPods,omitempty"`
-	Message           string             `json:"message,omitempty"`
-}
-
 // VectorPipelineStatus reports reconciliation state.
 type VectorPipelineStatus struct {
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
-	TargetCount        int32 `json:"targetCount,omitempty"`
-	// +listType=map
-	// +listMapKey=namespace
-	// +listMapKey=name
-	Targets []VectorPipelineTargetStatus `json:"targets,omitempty"`
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
+	AppliedConfigHash  string `json:"appliedConfigHash,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
@@ -93,7 +74,7 @@ type VectorPipelineStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:printcolumn:name="Targets",type=integer,JSONPath=".status.targetCount"
+// +kubebuilder:printcolumn:name="TargetConfig",type=string,JSONPath=".spec.targetConfigRef.name"
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=".status.conditions[?(@.type=='Ready')].status"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=".metadata.creationTimestamp"
 // +kubebuilder:resource:scope=Namespaced

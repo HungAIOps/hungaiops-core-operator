@@ -19,8 +19,7 @@ func pipelineEventHandler() handler.EventHandler {
 			enqueuePipeline(queue, e.Object)
 		},
 		UpdateFunc: func(_ context.Context, e event.TypedUpdateEvent[client.Object], queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueuePipeline(queue, e.ObjectOld)
-			enqueuePipeline(queue, e.ObjectNew)
+			enqueuePipelineUpdate(queue, e.ObjectOld, e.ObjectNew)
 		},
 		DeleteFunc: func(_ context.Context, e event.TypedDeleteEvent[client.Object], queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			enqueuePipeline(queue, e.Object)
@@ -29,6 +28,11 @@ func pipelineEventHandler() handler.EventHandler {
 			enqueuePipeline(queue, e.Object)
 		},
 	}
+}
+
+func enqueuePipelineUpdate(queue workqueue.TypedRateLimitingInterface[reconcile.Request], oldObject, newObject client.Object) {
+	enqueuePipeline(queue, oldObject)
+	enqueuePipeline(queue, newObject)
 }
 
 func enqueuePipeline(queue workqueue.TypedRateLimitingInterface[reconcile.Request], object client.Object) {

@@ -1,6 +1,6 @@
 # RCA Operator Helm chart
 
-Install the operator and its `VectorPipeline` CRD:
+Install the operator and its `VectorPipeline` and `VectorTargetConfig` CRDs:
 
 ```sh
 helm install rca-operator ./deploy/chart \
@@ -28,11 +28,26 @@ ClusterRoleBinding separately if RBAC is managed outside Helm. If
 `serviceAccount.create=false`, set `serviceAccount.name` to the existing
 service account.
 
-The CRD is stored under Helm's `crds/` directory. Helm installs it on initial
-installation but does not upgrade or delete CRDs. Apply updated CRD manifests
-separately before upgrading the operator when an API change requires it.
-Uninstalling the release leaves the CRD and its custom resources intact.
+The CRDs are stored under Helm's `crds/` directory. Helm installs them on
+initial installation but does not upgrade or delete CRDs. Apply updated CRD
+manifests separately before upgrading the operator when an API change requires
+it. Uninstalling the release leaves the CRDs and their custom resources intact.
 
 Metrics are available on port 8080 inside the pod. Set
 `metricsService.enabled=true` to create a ClusterIP service for scraping.
 The health and readiness probes use port 8081.
+
+Create a `VectorTargetConfig` after the operator is installed and before
+installing the Vector chart. The operator creates its ConfigMap in the target
+DaemonSet's namespace, including when that DaemonSet has not been installed
+yet. Configure the Vector chart to mount the same ConfigMap:
+
+```yaml
+existingConfigMaps:
+  - <configMap.name>
+```
+
+For example, if `spec.configMap.name` is `vector-agent-a-config`, set
+`existingConfigMaps: [vector-agent-a-config]` in the Vector chart values.
+The DaemonSet must start Vector with `--config-dir` and `--watch-config` for
+hot reload to work.

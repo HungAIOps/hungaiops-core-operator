@@ -24,19 +24,19 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
-type DaemonSetReconciler struct {
+type VectorTargetConfigReconciler struct {
 	client.Client
 	APIReader        client.Reader
 	Scheme           *runtime.Scheme
@@ -52,10 +52,22 @@ type debounceState struct {
 	until       time.Time
 }
 
+type pipelineOutcome struct {
+	pipeline       *loggingv1alpha1.VectorPipeline
+	accepted       bool
+	acceptedReason string
+	message        string
+	applied        bool
+	reloaded       bool
+	reloadReason   string
+	reloadMessage  string
+	hash           string
+}
+
 var (
 	reconcileDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name: "rca_operator_reconcile_duration_seconds",
-		Help: "Duration of logging DaemonSet reconciliations.",
+		Help: "Duration of VectorTargetConfig reconciliations.",
 	}, []string{"namespace", "daemonset"})
 	validationFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rca_operator_validation_failures_total",
@@ -64,11 +76,11 @@ var (
 	reloadSuccesses = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rca_operator_reload_successes_total",
 		Help: "Number of successful Vector config reloads.",
-	}, []string{"namespace", "daemonset", "strategy"})
+	}, []string{"namespace", "daemonset"})
 	reloadFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rca_operator_reload_failures_total",
 		Help: "Number of failed Vector config reloads.",
-	}, []string{"namespace", "daemonset", "strategy"})
+	}, []string{"namespace", "daemonset"})
 	pipelineCount = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "rca_operator_pipelines_per_daemonset",
 		Help: "Number of accepted Vector pipelines for each DaemonSet.",
@@ -79,70 +91,94 @@ func init() {
 	metrics.Registry.MustRegister(reconcileDuration, validationFailures, reloadSuccesses, reloadFailures, pipelineCount)
 }
 
-// +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch;patch
-// +kubebuilder:rbac:groups="",resources=configmaps;pods;events,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=logging.example.io,resources=vectorpipelines,verbs=get;list;watch;update;patch
-// +kubebuilder:rbac:groups=logging.example.io,resources=vectorpipelines/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=logging.example.io,resources=vectorpipelines/finalizers,verbs=update
-func (r *DaemonSetReconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
+func (r *VectorTargetConfigReconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
 	started := time.Now()
 	defer func() {
 		reconcileDuration.WithLabelValues(request.Namespace, request.Name).Observe(time.Since(started).Seconds())
 	}()
 
-	logger := log.FromContext(ctx).WithValues("daemonset", request.NamespacedName)
-	ds := &appsv1.DaemonSet{}
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
-	if err := reader.Get(ctx, request.NamespacedName, ds); err != nil {
+	logger := log.FromContext(ctx).WithValues("targetConfig", request.NamespacedName)
+	config := &loggingv1alpha1.VectorTargetConfig{}
+	if err := r.Get(ctx, request.NamespacedName, config); err != nil {
 		if apierrors.IsNotFound(err) {
-			if cleanupErr := r.cleanTarget(ctx, request.NamespacedName, metav1.ConditionFalse, "NotFound", "DaemonSet was not found"); cleanupErr != nil {
-				return reconcile.Result{}, cleanupErr
-			}
-			return reconcile.Result{}, nil
+			return reconcile.Result{}, r.markMissingTargetConfig(ctx, request.NamespacedName)
 		}
 		return reconcile.Result{}, err
 	}
-	if ds.Labels[common.ManagedLabel] != "true" {
-		if err := r.cleanTarget(ctx, request.NamespacedName, metav1.ConditionFalse, "NotManaged", "DaemonSet is not labeled as operator-managed"); err != nil {
+	if !config.DeletionTimestamp.IsZero() {
+		return reconcile.Result{}, r.finalizeTargetConfig(ctx, config)
+	}
+	if !controllerutil.ContainsFinalizer(config, common.TargetConfigFinalizer) {
+		controllerutil.AddFinalizer(config, common.TargetConfigFinalizer)
+		if err := r.Update(ctx, config); err != nil {
 			return reconcile.Result{}, err
 		}
 		return reconcile.Result{}, nil
 	}
 
-	pipelines, err := r.pipelinesForTarget(ctx, request.NamespacedName)
+	targetKey := targets.TargetKey(config)
+	configs, err := r.targetConfigsForDaemonSet(ctx, targetKey)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	if duplicate := newerDuplicate(configs, config); duplicate {
+		message := fmt.Sprintf("another VectorTargetConfig already manages DaemonSet %s", targetKey)
+		setConfigCondition(config, "TargetResolved", metav1.ConditionFalse, "DuplicateTarget", message)
+		setConfigCondition(config, "Validated", metav1.ConditionFalse, "DuplicateTarget", message)
+		setConfigCondition(config, "Applied", metav1.ConditionFalse, "DuplicateTarget", message)
+		setConfigCondition(config, "Reloaded", metav1.ConditionFalse, "DuplicateTarget", message)
+		setConfigCondition(config, "Ready", metav1.ConditionFalse, "DuplicateTarget", message)
+		outcomes, err := r.pipelineOutcomes(ctx, config)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		for i := range outcomes {
+			outcomes[i].accepted = false
+			outcomes[i].acceptedReason = "DuplicateTarget"
+			outcomes[i].message = message
+		}
+		if err := r.persistPipelineOutcomes(ctx, config, outcomes, false, false, false, message); err != nil {
+			return reconcile.Result{}, err
+		}
+		if err := r.updateTargetConfigStatus(ctx, config); err != nil {
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+
+	pipelines, err := r.pipelinesForTargetConfig(ctx, request.NamespacedName)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
 	if requeueAfter, waiting := r.debouncePipelines(request.NamespacedName.String(), pipelines); waiting {
 		return reconcile.Result{RequeueAfter: requeueAfter}, nil
 	}
+
+	ds, targetResolved, targetReason, targetMessage, err := r.resolveTarget(ctx, config)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	setConfigCondition(config, "TargetResolved", conditionStatus(targetResolved), targetReason, targetMessage)
+
+	outcomes := make([]pipelineOutcome, 0, len(pipelines))
 	active := make([]*loggingv1alpha1.VectorPipeline, 0, len(pipelines))
-	for _, pipeline := range pipelines {
+	for i := range pipelines {
+		pipeline := &pipelines[i]
 		if !pipeline.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if !targets.Allowed(ds, pipeline.Namespace) {
-			message := fmt.Sprintf("pipeline namespace %q is not allowed by the DaemonSet", pipeline.Namespace)
-			r.Recorder.Eventf(pipeline, corev1.EventTypeWarning, "NamespaceNotAllowed", "%s", message)
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "TargetResolved", metav1.ConditionTrue, "Resolved", "managed DaemonSet target resolved")
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "Validated", metav1.ConditionFalse, "NamespaceNotAllowed", message)
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "Applied", metav1.ConditionFalse, "NamespaceNotAllowed", message)
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "Reloaded", metav1.ConditionFalse, "NamespaceNotAllowed", message)
-			if err := r.updatePipelineStatus(ctx, pipeline, ds.Namespace, ds.Name); err != nil {
-				return reconcile.Result{}, err
-			}
+		outcome := pipelineOutcome{pipeline: pipeline}
+		if !targets.Allowed(config, pipeline.Namespace) {
+			outcome.acceptedReason = "NamespaceNotAllowed"
+			outcome.message = fmt.Sprintf("pipeline namespace %q is not allowed by VectorTargetConfig %s/%s", pipeline.Namespace, config.Namespace, config.Name)
+			outcomes = append(outcomes, outcome)
 			continue
 		}
+		outcome.accepted = true
+		outcome.acceptedReason = "Accepted"
+		outcome.message = "pipeline is allowed by VectorTargetConfig"
+		outcomes = append(outcomes, outcome)
 		active = append(active, pipeline)
-		if !controllerutil.ContainsFinalizer(pipeline, common.PipelineFinalizer) {
-			controllerutil.AddFinalizer(pipeline, common.PipelineFinalizer)
-			if err := r.Update(ctx, pipeline); err != nil {
-				return reconcile.Result{}, err
-			}
-		}
 	}
 	sort.Slice(active, func(i, j int) bool {
 		if active[i].Spec.Priority != active[j].Spec.Priority {
@@ -153,451 +189,532 @@ func (r *DaemonSetReconciler) Reconcile(ctx context.Context, request reconcile.R
 		}
 		return active[i].Name < active[j].Name
 	})
-	pipelineCount.WithLabelValues(ds.Namespace, ds.Name).Set(float64(len(active)))
-	for _, pipeline := range active {
-		r.setCondition(pipeline, ds.Namespace, ds.Name, "TargetResolved", metav1.ConditionTrue, "Resolved", "managed DaemonSet target resolved")
-	}
-
-	rendered, err := render.Render(active)
+	vectorConfig, err := render.ResolveVectorConfig(config.Spec.VectorConfig)
 	if err != nil {
-		return reconcile.Result{}, err
-	}
-	excluded, validationErr := validateconfig.Isolate(ctx, r.validator(), rendered.Files)
-	if validationErr != nil {
-		validationFailures.WithLabelValues(ds.Namespace, ds.Name).Inc()
-		r.Recorder.Eventf(ds, corev1.EventTypeWarning, "ValidationFailed", "Rendered Vector config is invalid: %v", validationErr)
-		logger.Error(validationErr, "Vector config validation failed; retaining last good config")
-		for _, pipeline := range active {
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "Validated", metav1.ConditionFalse, "ValidationFailed", validationErr.Error())
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "Applied", metav1.ConditionFalse, "ValidationFailed", validationErr.Error())
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "Reloaded", metav1.ConditionFalse, "ValidationFailed", validationErr.Error())
-			if err := r.updatePipelineStatus(ctx, pipeline, ds.Namespace, ds.Name); err != nil {
-				return reconcile.Result{}, err
+		validationFailures.WithLabelValues(config.Spec.Target.Namespace, config.Spec.Target.Name).Inc()
+		message := fmt.Sprintf("invalid vectorConfig: %v", err)
+		setConfigCondition(config, "Validated", metav1.ConditionFalse, "InvalidVectorConfig", message)
+		setConfigCondition(config, "Applied", metav1.ConditionFalse, "InvalidVectorConfig", message)
+		setConfigCondition(config, "Reloaded", metav1.ConditionFalse, "InvalidVectorConfig", message)
+		setConfigCondition(config, "Ready", metav1.ConditionFalse, "InvalidVectorConfig", message)
+		for i := range outcomes {
+			if outcomes[i].accepted {
+				outcomes[i].accepted = false
+				outcomes[i].acceptedReason = "InvalidVectorConfig"
+				outcomes[i].message = message
 			}
+		}
+		if err := r.persistPipelineOutcomes(ctx, config, outcomes, false, false, false, message); err != nil {
+			return reconcile.Result{}, err
+		}
+		if err := r.updateTargetConfigStatus(ctx, config); err != nil {
+			return reconcile.Result{}, err
 		}
 		return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
 	valid := make([]*loggingv1alpha1.VectorPipeline, 0, len(active))
 	for _, pipeline := range active {
-		filename := "pipeline-" + pipeline.Namespace + "-" + pipeline.Name + ".yaml"
-		if invalid, found := excluded[filename]; found {
-			validationFailures.WithLabelValues(ds.Namespace, ds.Name).Inc()
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "Validated", metav1.ConditionFalse, "ValidationFailed", invalid.Error())
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "Applied", metav1.ConditionFalse, "ValidationFailed", invalid.Error())
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "Reloaded", metav1.ConditionFalse, "ValidationFailed", invalid.Error())
-			if err := r.updatePipelineStatus(ctx, pipeline, ds.Namespace, ds.Name); err != nil {
-				return reconcile.Result{}, err
-			}
-			r.Recorder.Eventf(pipeline, corev1.EventTypeWarning, "ValidationFailed", "Pipeline is excluded from %s/%s config: %v", ds.Namespace, ds.Name, invalid)
+		tentative := append(append([]*loggingv1alpha1.VectorPipeline(nil), valid...), pipeline)
+		if _, renderErr := render.Render(vectorConfig, tentative); renderErr != nil {
+			r.setPipelineOutcome(outcomes, pipeline, false, "InvalidPipeline", renderErr.Error())
 			continue
 		}
-		r.setCondition(pipeline, ds.Namespace, ds.Name, "Validated", metav1.ConditionTrue, "Valid", "Vector config validated")
 		valid = append(valid, pipeline)
 	}
-	if len(excluded) > 0 {
-		rendered, err = render.Render(valid)
-		if err != nil {
+	rendered, err := render.Render(vectorConfig, valid)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	excluded, validationErr := validateconfig.Isolate(ctx, r.validator(), rendered.Files)
+	if validationErr != nil {
+		validationFailures.WithLabelValues(config.Spec.Target.Namespace, config.Spec.Target.Name).Inc()
+		message := fmt.Sprintf("merged Vector config is invalid: %v", validationErr)
+		logger.Error(validationErr, "Vector config validation failed; retaining last good ConfigMap")
+		setConfigCondition(config, "Validated", metav1.ConditionFalse, "ValidationFailed", message)
+		setConfigCondition(config, "Applied", metav1.ConditionFalse, "ValidationFailed", message)
+		setConfigCondition(config, "Reloaded", metav1.ConditionFalse, "ValidationFailed", message)
+		setConfigCondition(config, "Ready", metav1.ConditionFalse, "ValidationFailed", message)
+		for _, pipeline := range valid {
+			r.setPipelineOutcome(outcomes, pipeline, false, "ValidationFailed", message)
+		}
+		if err := r.persistPipelineOutcomes(ctx, config, outcomes, false, false, false, message); err != nil {
 			return reconcile.Result{}, err
 		}
+		if err := r.updateTargetConfigStatus(ctx, config); err != nil {
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
-	configMapName := ds.Name + "-rca-config"
-	oldConfig := &corev1.ConfigMap{}
+	valid = valid[:0]
+	for _, pipeline := range active {
+		filename := pipelineFilename(pipeline)
+		if validationMessage, failed := excluded[filename]; failed {
+			validationFailures.WithLabelValues(config.Spec.Target.Namespace, config.Spec.Target.Name).Inc()
+			r.setPipelineOutcome(outcomes, pipeline, false, "ValidationFailed", validationMessage.Error())
+			r.eventf(pipeline, corev1.EventTypeWarning, "ValidationFailed", "Pipeline excluded from %s/%s config: %v", config.Namespace, config.Name, validationMessage)
+			continue
+		}
+		if outcome := findPipelineOutcome(outcomes, pipeline); outcome != nil && outcome.accepted {
+			valid = append(valid, pipeline)
+		}
+	}
+	rendered, err = render.Render(vectorConfig, valid)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	pipelineCount.WithLabelValues(config.Spec.Target.Namespace, config.Spec.Target.Name).Set(float64(len(valid)))
+	setConfigCondition(config, "Validated", metav1.ConditionTrue, "Valid", "Vector config validated; invalid pipelines are isolated")
+
+	configMapKey := types.NamespacedName{Namespace: config.Spec.Target.Namespace, Name: config.Spec.ConfigMap.Name}
+	oldConfigMap := &corev1.ConfigMap{}
 	oldFound := true
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ds.Namespace, Name: configMapName}, oldConfig); err != nil {
+	if err := r.Get(ctx, configMapKey, oldConfigMap); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return reconcile.Result{}, err
 		}
 		oldFound = false
-		oldConfig = &corev1.ConfigMap{}
+		oldConfigMap = &corev1.ConfigMap{}
 	}
-	if oldFound && oldConfig.Annotations[common.ConfigHashAnnotation] == rendered.Hash {
-		for _, pipeline := range valid {
-			r.setPipelineTarget(pipeline, ds.Namespace, ds.Name, "config already applied", rendered.Hash)
-			if err := r.updatePipelineStatus(ctx, pipeline, ds.Namespace, ds.Name); err != nil {
-				return reconcile.Result{}, err
-			}
-		}
-		if err := r.finishDeletedPipelines(ctx, pipelines); err != nil {
+	restartRequired := oldFound && reload.RestartRequired(oldConfigMap.Data, rendered.Files)
+	if previous := findCondition(config.Status.Conditions, "RestartRequired"); previous != nil && previous.Status == metav1.ConditionTrue {
+		restartRequired = true
+	}
+	configMapChanged := !oldFound || oldConfigMap.Annotations[common.ConfigHashAnnotation] != rendered.Hash ||
+		!apiequality.Semantic.DeepEqual(oldConfigMap.Data, rendered.Files)
+	if configMapChanged {
+		if err := r.applyConfigMap(ctx, config, rendered.Files, rendered.Hash); err != nil {
+			r.eventf(config, corev1.EventTypeWarning, "ApplyFailed", "Failed to apply ConfigMap: %v", err)
 			return reconcile.Result{}, err
 		}
-		return r.verifyReload(ctx, ds, valid, rendered.Hash, reload.RequestedStrategy(ds))
+		logger.Info("applied Vector config", "hash", rendered.Hash, "pipelineCount", len(valid), "configMap", configMapKey)
+		r.eventf(config, corev1.EventTypeNormal, "ConfigApplied", "Applied Vector config hash %s for %d pipelines", rendered.Hash, len(valid))
 	}
-	previousData := oldConfig.Data
-	strategy := reload.EffectiveStrategy(reload.RequestedStrategy(ds), previousData, rendered.Files)
-	if err := r.applyConfigMap(ctx, ds, configMapName, rendered.Files, rendered.Hash); err != nil {
-		r.Recorder.Eventf(ds, corev1.EventTypeWarning, "ApplyFailed", "Failed to apply config: %v", err)
-		return reconcile.Result{}, err
+	previousHash := config.Status.AppliedConfigHash
+	config.Status.ConfigMapName = config.Spec.ConfigMap.Name
+	config.Status.AppliedConfigHash = rendered.Hash
+	if previousHash != rendered.Hash || configMapChanged {
+		now := metav1.Now()
+		config.Status.LastAppliedTime = &now
 	}
-	logger.Info("applied Vector config", "hash", rendered.Hash, "pipelineCount", len(valid), "configDir", targets.ConfigDir(ds))
-	r.Recorder.Eventf(ds, corev1.EventTypeNormal, "ConfigApplied", "Applied Vector config hash %s for %d pipelines", rendered.Hash, len(valid))
-	for _, pipeline := range active {
-		if _, invalid := excluded["pipeline-"+pipeline.Namespace+"-"+pipeline.Name+".yaml"]; invalid {
+	setConfigCondition(config, "Applied", metav1.ConditionTrue, "Applied", "Vector ConfigMap applied")
+	for _, pipeline := range valid {
+		if outcome := findPipelineOutcome(outcomes, pipeline); outcome != nil {
+			outcome.applied = true
+			outcome.hash = rendered.Hash
+		}
+	}
+	for i := range outcomes {
+		if !outcomes[i].accepted {
 			continue
 		}
-		r.setPipelineTarget(pipeline, ds.Namespace, ds.Name, "config applied", rendered.Hash)
-		if err := r.updatePipelineStatus(ctx, pipeline, ds.Namespace, ds.Name); err != nil {
-			return reconcile.Result{}, err
+		outcomes[i].applied = false
+		outcomes[i].accepted = false
+		outcomes[i].acceptedReason = "ValidationFailed"
+		outcomes[i].message = "pipeline was not included in the validated configuration"
+	}
+	for _, pipeline := range valid {
+		if outcome := findPipelineOutcome(outcomes, pipeline); outcome != nil {
+			outcome.accepted = true
+			outcome.acceptedReason = "Accepted"
+			outcome.message = "pipeline config validated and applied"
 		}
 	}
-	if err := r.finishDeletedPipelines(ctx, pipelines); err != nil {
+
+	previousReloadCondition := findCondition(config.Status.Conditions, "Reloaded")
+	wasReloaded := previousReloadCondition != nil && previousReloadCondition.Status == metav1.ConditionTrue
+	reloaded, reloadReason, reloadMessage, requeueAfter, err := r.verifyHotReload(ctx, ds, targetResolved, rendered.Hash, config)
+	if err != nil {
 		return reconcile.Result{}, err
 	}
-	if strategy == reload.Rolling {
-		if err := r.patchRollingChecksum(ctx, ds, rendered.Hash); err != nil {
-			return reconcile.Result{}, err
-		}
+	setConfigCondition(config, "Reloaded", conditionStatus(reloaded), reloadReason, reloadMessage)
+	if reloaded {
+		restartRequired = false
 	}
-	return r.verifyReload(ctx, ds, valid, rendered.Hash, strategy)
+	if restartRequired {
+		setConfigCondition(config, "RestartRequired", metav1.ConditionTrue, "NonReloadableChange", "data_dir, api, or sources changed; restart Vector to apply these settings")
+	} else {
+		setConfigCondition(config, "RestartRequired", metav1.ConditionFalse, "NotRequired", "changes can be applied by hot reload")
+	}
+	if reloaded && !wasReloaded {
+		now := metav1.Now()
+		config.Status.LastReloadTime = &now
+		reloadSuccesses.WithLabelValues(config.Spec.Target.Namespace, config.Spec.Target.Name).Inc()
+		r.eventf(config, corev1.EventTypeNormal, "ConfigReloaded", "Vector config hash %s is active", rendered.Hash)
+	}
+	for i := range outcomes {
+		outcomes[i].reloaded = outcomes[i].accepted && outcomes[i].applied && reloaded
+		outcomes[i].reloadReason = reloadReason
+		outcomes[i].reloadMessage = reloadMessage
+	}
+	config.Status.ObservedGeneration = config.Generation
+	ready := targetResolved && reloaded
+	setConfigCondition(config, "Ready", conditionStatus(ready), readyReason(ready, targetReason, reloadReason), readyMessage(ready, targetMessage, reloadMessage))
+	if err := r.persistPipelineOutcomes(ctx, config, outcomes, targetResolved, true, reloaded, reloadMessage); err != nil {
+		return reconcile.Result{}, err
+	}
+	if err := r.updateTargetConfigStatus(ctx, config); err != nil {
+		return reconcile.Result{}, err
+	}
+	if !reloaded && reloadReason == "ReloadTimeout" &&
+		(previousReloadCondition == nil || previousReloadCondition.Reason != "ReloadTimeout") {
+		reloadFailures.WithLabelValues(config.Spec.Target.Namespace, config.Spec.Target.Name).Inc()
+		r.eventf(config, corev1.EventTypeWarning, "ReloadTimeout", "Timed out waiting for Vector config hash %s", rendered.Hash)
+	}
+	return reconcile.Result{RequeueAfter: requeueAfter}, nil
 }
 
-func (r *DaemonSetReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &loggingv1alpha1.VectorPipeline{}, common.PipelineTargetIndex,
+func (r *VectorTargetConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &loggingv1alpha1.VectorPipeline{}, common.PipelineTargetConfigIndex,
 		func(object client.Object) []string {
 			pipeline, ok := object.(*loggingv1alpha1.VectorPipeline)
-			if !ok {
+			if !ok || pipeline.Spec.TargetConfigRef.Name == "" {
 				return nil
 			}
-			return targets.Keys(pipeline)
+			return []string{targets.TargetConfigKey(pipeline)}
 		}); err != nil {
 		return err
 	}
-	managed := predicate.NewPredicateFuncs(func(object client.Object) bool {
-		return object.GetLabels()[common.ManagedLabel] == "true"
-	})
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &loggingv1alpha1.VectorTargetConfig{}, common.TargetConfigTargetIndex,
+		func(object client.Object) []string {
+			config, ok := object.(*loggingv1alpha1.VectorTargetConfig)
+			if !ok || config.Spec.Target.Namespace == "" || config.Spec.Target.Name == "" {
+				return nil
+			}
+			return []string{targets.TargetKey(config)}
+		}); err != nil {
+		return err
+	}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &loggingv1alpha1.VectorTargetConfig{}, common.TargetConfigMapIndex,
+		func(object client.Object) []string {
+			config, ok := object.(*loggingv1alpha1.VectorTargetConfig)
+			if !ok || config.Spec.Target.Namespace == "" || config.Spec.ConfigMap.Name == "" {
+				return nil
+			}
+			return []string{targets.ConfigMapKey(config)}
+		}); err != nil {
+		return err
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&appsv1.DaemonSet{}, builder.WithPredicates(managed)).
+		For(&loggingv1alpha1.VectorTargetConfig{}).
+		Watches(&loggingv1alpha1.VectorTargetConfig{}, r.duplicateTargetEventHandler()).
 		Watches(&loggingv1alpha1.VectorPipeline{}, pipelineEventHandler()).
-		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &appsv1.DaemonSet{}, handler.OnlyControllerOwner())).
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.mapConfigMapToTargetConfigs)).
+		Watches(&appsv1.DaemonSet{}, handler.EnqueueRequestsFromMapFunc(r.mapDaemonSetToTargetConfigs)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 4}).
 		Complete(r)
 }
 
-func (r *DaemonSetReconciler) validator() validateconfig.Runner {
+func (r *VectorTargetConfigReconciler) duplicateTargetEventHandler() handler.EventHandler {
+	enqueueMatching := func(ctx context.Context, queue workqueue.TypedRateLimitingInterface[reconcile.Request], object client.Object) {
+		config, ok := object.(*loggingv1alpha1.VectorTargetConfig)
+		if !ok || config.Spec.Target.Namespace == "" || config.Spec.Target.Name == "" {
+			return
+		}
+		configs := &loggingv1alpha1.VectorTargetConfigList{}
+		if err := r.List(ctx, configs, client.MatchingFields{common.TargetConfigTargetIndex: targets.TargetKey(config)}); err != nil {
+			ctrl.Log.Error(err, "unable to map VectorTargetConfig event to duplicate targets")
+			return
+		}
+		for i := range configs.Items {
+			queue.Add(reconcile.Request{NamespacedName: types.NamespacedName{Namespace: configs.Items[i].Namespace, Name: configs.Items[i].Name}})
+		}
+	}
+	return handler.Funcs{
+		CreateFunc: func(ctx context.Context, evt event.TypedCreateEvent[client.Object], queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueueMatching(ctx, queue, evt.Object)
+		},
+		UpdateFunc: func(ctx context.Context, evt event.TypedUpdateEvent[client.Object], queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueueMatching(ctx, queue, evt.ObjectOld)
+			enqueueMatching(ctx, queue, evt.ObjectNew)
+		},
+		DeleteFunc: func(ctx context.Context, evt event.TypedDeleteEvent[client.Object], queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueueMatching(ctx, queue, evt.Object)
+		},
+		GenericFunc: func(ctx context.Context, evt event.TypedGenericEvent[client.Object], queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueueMatching(ctx, queue, evt.Object)
+		},
+	}
+}
+
+func (r *VectorTargetConfigReconciler) mapConfigMapToTargetConfigs(ctx context.Context, object client.Object) []reconcile.Request {
+	configs := &loggingv1alpha1.VectorTargetConfigList{}
+	if err := r.List(ctx, configs, client.MatchingFields{common.TargetConfigMapIndex: targets.Key(object.GetNamespace(), object.GetName())}); err != nil {
+		log.FromContext(ctx).Error(err, "unable to map ConfigMap event to VectorTargetConfig")
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(configs.Items))
+	for i := range configs.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: configs.Items[i].Namespace, Name: configs.Items[i].Name}})
+	}
+	return requests
+}
+
+func (r *VectorTargetConfigReconciler) mapDaemonSetToTargetConfigs(ctx context.Context, object client.Object) []reconcile.Request {
+	configs := &loggingv1alpha1.VectorTargetConfigList{}
+	if err := r.List(ctx, configs, client.MatchingFields{common.TargetConfigTargetIndex: targets.Key(object.GetNamespace(), object.GetName())}); err != nil {
+		log.FromContext(ctx).Error(err, "unable to map DaemonSet event to VectorTargetConfig")
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(configs.Items))
+	for i := range configs.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: configs.Items[i].Namespace, Name: configs.Items[i].Name}})
+	}
+	return requests
+}
+
+func (r *VectorTargetConfigReconciler) validator() validateconfig.Runner {
 	if r.Validator != nil {
 		return r.Validator
 	}
 	return validateconfig.VectorRunner{}
 }
 
-func (r *DaemonSetReconciler) pipelinesForTarget(ctx context.Context, key types.NamespacedName) ([]*loggingv1alpha1.VectorPipeline, error) {
-	list := &loggingv1alpha1.VectorPipelineList{}
-	if err := r.List(ctx, list, client.MatchingFields{common.PipelineTargetIndex: targets.Key(key.Namespace, key.Name)}); err != nil {
+func (r *VectorTargetConfigReconciler) targetConfigsForDaemonSet(ctx context.Context, key string) ([]loggingv1alpha1.VectorTargetConfig, error) {
+	list := &loggingv1alpha1.VectorTargetConfigList{}
+	if err := r.List(ctx, list, client.MatchingFields{common.TargetConfigTargetIndex: key}); err != nil {
 		return nil, err
 	}
-	pipelines := make([]*loggingv1alpha1.VectorPipeline, 0, len(list.Items))
-	for i := range list.Items {
-		pipelines = append(pipelines, &list.Items[i])
-	}
-	return pipelines, nil
+	sort.Slice(list.Items, func(i, j int) bool {
+		if !list.Items[i].CreationTimestamp.Equal(&list.Items[j].CreationTimestamp) {
+			return list.Items[i].CreationTimestamp.Before(&list.Items[j].CreationTimestamp)
+		}
+		if list.Items[i].Namespace != list.Items[j].Namespace {
+			return list.Items[i].Namespace < list.Items[j].Namespace
+		}
+		return list.Items[i].Name < list.Items[j].Name
+	})
+	return list.Items, nil
 }
 
-func (r *DaemonSetReconciler) cleanTarget(ctx context.Context, key types.NamespacedName, status metav1.ConditionStatus, reason, message string) error {
-	pipelines, err := r.pipelinesForTarget(ctx, key)
+func newerDuplicate(configs []loggingv1alpha1.VectorTargetConfig, current *loggingv1alpha1.VectorTargetConfig) bool {
+	for i := range configs {
+		if configs[i].Namespace == current.Namespace && configs[i].Name == current.Name {
+			return i != 0
+		}
+	}
+	return false
+}
+
+func (r *VectorTargetConfigReconciler) pipelinesForTargetConfig(ctx context.Context, key types.NamespacedName) ([]loggingv1alpha1.VectorPipeline, error) {
+	list := &loggingv1alpha1.VectorPipelineList{}
+	if err := r.List(ctx, list, client.MatchingFields{common.PipelineTargetConfigIndex: targets.Key(key.Namespace, key.Name)}); err != nil {
+		return nil, err
+	}
+	return list.Items, nil
+}
+
+func (r *VectorTargetConfigReconciler) pipelineOutcomes(ctx context.Context, config *loggingv1alpha1.VectorTargetConfig) ([]pipelineOutcome, error) {
+	pipelines, err := r.pipelinesForTargetConfig(ctx, types.NamespacedName{Namespace: config.Namespace, Name: config.Name})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	for _, pipeline := range pipelines {
-		r.setCondition(pipeline, key.Namespace, key.Name, "TargetResolved", status, reason, message)
-		r.setCondition(pipeline, key.Namespace, key.Name, "Applied", metav1.ConditionFalse, reason, message)
-		r.setCondition(pipeline, key.Namespace, key.Name, "Reloaded", metav1.ConditionFalse, reason, message)
-		r.Recorder.Eventf(pipeline, corev1.EventTypeWarning, reason, "%s", message)
-		if err := r.updatePipelineStatus(ctx, pipeline, key.Namespace, key.Name); err != nil {
-			return err
+	outcomes := make([]pipelineOutcome, 0, len(pipelines))
+	for i := range pipelines {
+		if pipelines[i].DeletionTimestamp.IsZero() {
+			outcomes = append(outcomes, pipelineOutcome{pipeline: &pipelines[i]})
 		}
 	}
-	configMap := &corev1.ConfigMap{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: key.Namespace, Name: key.Name + "-rca-config"}, configMap); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return err
-		}
-	} else if operatorOwnedConfigMap(configMap, key.Name) {
-		if err := r.Delete(ctx, configMap); err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-	}
-	return r.finishDeletedPipelines(ctx, pipelines)
+	return outcomes, nil
 }
 
-func operatorOwnedConfigMap(configMap *corev1.ConfigMap, daemonSetName string) bool {
-	if configMap.Labels[common.ManagedLabel] != "true" || configMap.Annotations[common.ConfigHashAnnotation] == "" {
-		return false
+func (r *VectorTargetConfigReconciler) resolveTarget(ctx context.Context, config *loggingv1alpha1.VectorTargetConfig) (*appsv1.DaemonSet, bool, string, string, error) {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
 	}
-	for _, owner := range configMap.OwnerReferences {
-		if owner.Kind == "DaemonSet" && owner.Name == daemonSetName && owner.Controller != nil && *owner.Controller {
+	ds := &appsv1.DaemonSet{}
+	key := types.NamespacedName{Namespace: config.Spec.Target.Namespace, Name: config.Spec.Target.Name}
+	if err := reader.Get(ctx, key, ds); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, false, "DaemonSetNotFound", fmt.Sprintf("target DaemonSet %s was not found", key), nil
+		}
+		return nil, false, "", "", err
+	}
+	if !configMapMounted(ds, config.Spec.ConfigMap.Name) {
+		return ds, false, "VolumeNotMounted", fmt.Sprintf("ConfigMap %q is not mounted by the target DaemonSet", config.Spec.ConfigMap.Name), nil
+	}
+	hasConfigDir, hasWatchConfig := vectorArgs(ds)
+	if !hasConfigDir {
+		return ds, false, "ConfigDirNotEnabled", "a Vector container must start with --config-dir", nil
+	}
+	if !hasWatchConfig {
+		return ds, false, "WatchConfigDisabled", "a Vector container must start with --watch-config", nil
+	}
+	return ds, true, "Resolved", "target DaemonSet and hot-reload configuration resolved", nil
+}
+
+func configMapMounted(ds *appsv1.DaemonSet, configMapName string) bool {
+	volumes := make(map[string]bool)
+	for _, volume := range ds.Spec.Template.Spec.Volumes {
+		if volume.ConfigMap != nil && volume.ConfigMap.Name == configMapName {
+			volumes[volume.Name] = true
+		}
+	}
+	for _, container := range ds.Spec.Template.Spec.Containers {
+		for _, mount := range container.VolumeMounts {
+			if volumes[mount.Name] && mount.MountPath == "/etc/vector" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func vectorArgs(ds *appsv1.DaemonSet) (bool, bool) {
+	hasConfigDir := false
+	for _, container := range ds.Spec.Template.Spec.Containers {
+		configDir := containerArgsContain(container, "--config-dir")
+		watchConfig := containerArgsContain(container, "--watch-config")
+		if configDir {
+			hasConfigDir = true
+		}
+		if configDir && watchConfig {
+			return true, true
+		}
+	}
+	return hasConfigDir, false
+}
+
+func containerArgsContain(container corev1.Container, flag string) bool {
+	for _, arg := range append(append([]string(nil), container.Command...), container.Args...) {
+		if arg == flag || strings.HasPrefix(arg, flag+"=") {
 			return true
 		}
 	}
 	return false
 }
 
-func (r *DaemonSetReconciler) applyConfigMap(ctx context.Context, ds *appsv1.DaemonSet, name string, data map[string]string, hash string) error {
+func (r *VectorTargetConfigReconciler) applyConfigMap(ctx context.Context, config *loggingv1alpha1.VectorTargetConfig, data map[string]string, hash string) error {
+	ownerReferences := []metav1.OwnerReference{}
+	if config.Namespace == config.Spec.Target.Namespace {
+		ownerReferences = append(ownerReferences, *metav1.NewControllerRef(config, loggingv1alpha1.GroupVersion.WithKind("VectorTargetConfig")))
+	}
 	configMap := &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace:       ds.Namespace,
-			Name:            name,
-			Labels:          map[string]string{common.ManagedLabel: "true"},
+			Namespace:       config.Spec.Target.Namespace,
+			Name:            config.Spec.ConfigMap.Name,
 			Annotations:     map[string]string{common.ConfigHashAnnotation: hash},
-			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ds, appsv1.SchemeGroupVersion.WithKind("DaemonSet"))},
+			OwnerReferences: ownerReferences,
 		},
 		Data: data,
 	}
 	return r.Patch(ctx, configMap, client.Apply, client.FieldOwner(common.ConfigFieldManager), client.ForceOwnership)
 }
 
-func (r *DaemonSetReconciler) patchRollingChecksum(ctx context.Context, ds *appsv1.DaemonSet, hash string) error {
-	patch := &appsv1.DaemonSet{
-		TypeMeta:   metav1.TypeMeta{APIVersion: appsv1.SchemeGroupVersion.String(), Kind: "DaemonSet"},
-		ObjectMeta: metav1.ObjectMeta{Namespace: ds.Namespace, Name: ds.Name},
-		Spec: appsv1.DaemonSetSpec{
-			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
-				Annotations: map[string]string{"checksum/config": hash},
-			}},
-		},
+func (r *VectorTargetConfigReconciler) verifyHotReload(ctx context.Context, ds *appsv1.DaemonSet, targetResolved bool, hash string, config *loggingv1alpha1.VectorTargetConfig) (bool, string, string, time.Duration, error) {
+	if !targetResolved || ds == nil {
+		condition := findCondition(config.Status.Conditions, "TargetResolved")
+		reason, message := "TargetNotResolved", "hot reload cannot be verified until the target is resolved"
+		if condition != nil {
+			reason, message = condition.Reason, condition.Message
+		}
+		return false, reason, message, 30 * time.Second, nil
 	}
-	if err := r.Patch(ctx, patch, client.Apply, client.FieldOwner(common.ReloadFieldManager), client.ForceOwnership); err != nil {
-		return err
+	selector, err := metav1.LabelSelectorAsSelector(ds.Spec.Selector)
+	if err != nil {
+		return false, "InvalidDaemonSetSelector", err.Error(), 30 * time.Second, err
 	}
-	r.Recorder.Eventf(ds, corev1.EventTypeNormal, "RollingReloadStarted", "Started rolling reload for config hash %s", hash)
-	return nil
-}
-
-func (r *DaemonSetReconciler) verifyReload(ctx context.Context, ds *appsv1.DaemonSet, pipelines []*loggingv1alpha1.VectorPipeline, hash string, strategy reload.Strategy) (reconcile.Result, error) {
-	ready := false
-	switch strategy {
-	case reload.Rolling:
-		reader := r.APIReader
-		if reader == nil {
-			reader = r.Client
-		}
-		latest := &appsv1.DaemonSet{}
-		if err := reader.Get(ctx, types.NamespacedName{Namespace: ds.Namespace, Name: ds.Name}, latest); err != nil {
-			return reconcile.Result{}, err
-		}
-		ds = latest
-		ready = ds.Status.ObservedGeneration >= ds.Generation &&
-			ds.Status.UpdatedNumberScheduled >= ds.Status.DesiredNumberScheduled &&
-			ds.Status.NumberAvailable >= ds.Status.DesiredNumberScheduled
-		for _, pipeline := range pipelines {
-			r.setPodCounts(pipeline, ds.Namespace, ds.Name, ds.Status.NumberReady, ds.Status.DesiredNumberScheduled)
-		}
-	default:
-		selector, err := metav1.LabelSelectorAsSelector(ds.Spec.Selector)
-		if err != nil {
-			return reconcile.Result{}, err
-		}
-		pods := &corev1.PodList{}
-		if err := r.List(ctx, pods, client.InNamespace(ds.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-			return reconcile.Result{}, err
-		}
-		desired := int(ds.Status.DesiredNumberScheduled)
-		readyPods := 0
-		for i := range pods.Items {
-			if pods.Items[i].DeletionTimestamp.IsZero() &&
-				pods.Items[i].Annotations[common.PodConfigHashAnnotation] == hash &&
-				podIsReady(&pods.Items[i]) {
-				readyPods++
-			}
-		}
-		for _, pipeline := range pipelines {
-			if !pipeline.DeletionTimestamp.IsZero() {
-				continue
-			}
-			r.setPodCounts(pipeline, ds.Namespace, ds.Name, int32(readyPods), ds.Status.DesiredNumberScheduled)
-		}
-		ready = readyPods >= desired
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(ds.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return false, "", "", 0, err
 	}
-	if ready {
-		logger := log.FromContext(ctx)
-		reportSuccess := false
-		for _, pipeline := range pipelines {
-			if pipeline.DeletionTimestamp.IsZero() && !pipelineHasReloadedHash(pipeline, ds.Namespace, ds.Name, hash) {
-				reportSuccess = true
-				break
-			}
+	readyPods := 0
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.DeletionTimestamp.IsZero() && pod.Annotations[common.PodConfigHashAnnotation] == hash && podIsReady(pod) {
+			readyPods++
 		}
-		if reportSuccess {
-			reloadSuccesses.WithLabelValues(ds.Namespace, ds.Name, string(strategy)).Inc()
-			r.Recorder.Eventf(ds, corev1.EventTypeNormal, "ConfigReloaded", "Vector config hash %s is active (%s)", hash, strategy)
-			logger.Info("Vector config reload verified", "hash", hash, "strategy", strategy)
-		}
-		now := metav1.Now()
-		for _, pipeline := range pipelines {
-			if !pipeline.DeletionTimestamp.IsZero() {
-				continue
-			}
-			newlyReloaded := !pipelineHasReloadedHash(pipeline, ds.Namespace, ds.Name, hash)
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "Reloaded", metav1.ConditionTrue, "Reloaded", "Vector is running the applied config")
-			if newlyReloaded {
-				r.setReloadTime(pipeline, ds.Namespace, ds.Name, &now)
-			}
-			if err := r.updatePipelineStatus(ctx, pipeline, ds.Namespace, ds.Name); err != nil {
-				return reconcile.Result{}, err
-			}
-		}
-		if err := r.finishDeletedPipelines(ctx, pipelines); err != nil {
-			return reconcile.Result{}, err
-		}
-		return reconcile.Result{}, nil
+	}
+	desired := int(ds.Status.DesiredNumberScheduled)
+	if desired > 0 && readyPods >= desired {
+		return true, "Reloaded", "Vector reports the applied config hash", 0, nil
 	}
 
 	now := metav1.Now()
-	timedOut := false
 	timeout := r.HotReloadTimeout
 	if timeout == 0 {
 		timeout = time.Duration(common.DefaultReloadTimeoutSeconds) * time.Second
 	}
-	for _, pipeline := range pipelines {
-		if !pipeline.DeletionTimestamp.IsZero() {
-			continue
-		}
-		status := r.getPipelineTarget(pipeline, ds.Namespace, ds.Name)
-		start := now
-		if cond := findCondition(status.Conditions, "Reloaded"); cond != nil && (cond.Reason == "ReloadInProgress" || cond.Reason == "ReloadTimeout") {
-			start = cond.LastTransitionTime
-		}
-		if now.Sub(start.Time) >= timeout {
-			timedOut = true
-			previous := findCondition(status.Conditions, "Reloaded")
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "Reloaded", metav1.ConditionFalse, "ReloadTimeout", "timed out waiting for Vector to report the new config hash")
-			if previous == nil || previous.Reason != "ReloadTimeout" {
-				reloadFailures.WithLabelValues(ds.Namespace, ds.Name, string(strategy)).Inc()
-			}
-		} else {
-			r.setCondition(pipeline, ds.Namespace, ds.Name, "Reloaded", metav1.ConditionFalse, "ReloadInProgress", "waiting for Vector to report the new config hash")
-		}
-		if err := r.updatePipelineStatus(ctx, pipeline, ds.Namespace, ds.Name); err != nil {
-			return reconcile.Result{}, err
-		}
+	start := now
+	if condition := findCondition(config.Status.Conditions, "Reloaded"); condition != nil &&
+		(condition.Reason == "ReloadInProgress" || condition.Reason == "ReloadTimeout") {
+		start = condition.LastTransitionTime
 	}
-	if timedOut {
-		r.Recorder.Eventf(ds, corev1.EventTypeWarning, "ReloadTimeout", "Timed out waiting for config hash %s", hash)
-		log.FromContext(ctx).Error(fmt.Errorf("timed out waiting for Vector config hash %s", hash), "Vector config reload failed", "strategy", strategy)
-		return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
+	if now.Sub(start.Time) >= timeout {
+		return false, "ReloadTimeout", "timed out waiting for Vector to report the new config hash", 30 * time.Second, nil
 	}
-	return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
+	return false, "ReloadInProgress", "waiting for Vector to report the new config hash", 5 * time.Second, nil
 }
 
-func (r *DaemonSetReconciler) finishDeletedPipelines(ctx context.Context, pipelines []*loggingv1alpha1.VectorPipeline) error {
-	for _, pipeline := range pipelines {
-		if pipeline.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(pipeline, common.PipelineFinalizer) {
-			continue
+func (r *VectorTargetConfigReconciler) persistPipelineOutcomes(ctx context.Context, config *loggingv1alpha1.VectorTargetConfig, outcomes []pipelineOutcome, targetResolved, applied, reloaded bool, reloadMessage string) error {
+	entries := make([]loggingv1alpha1.VectorTargetConfigPipelineStatus, 0, len(outcomes))
+	for i := range outcomes {
+		outcome := &outcomes[i]
+		conditions := []metav1.Condition{}
+		acceptedStatus := metav1.ConditionFalse
+		if outcome.accepted {
+			acceptedStatus = metav1.ConditionTrue
 		}
-		allRemoved := true
-		for _, target := range pipeline.Spec.Targets {
-			configMap := &corev1.ConfigMap{}
-			err := r.Get(ctx, types.NamespacedName{Namespace: target.Namespace, Name: target.Name + "-rca-config"}, configMap)
-			if err == nil {
-				if _, exists := configMap.Data["pipeline-"+pipeline.Namespace+"-"+pipeline.Name+".yaml"]; exists {
-					allRemoved = false
-					break
-				}
-			} else if !apierrors.IsNotFound(err) {
-				return err
-			}
+		setCondition(&conditions, outcome.pipeline.Generation, "Accepted", acceptedStatus, outcome.acceptedReason, outcome.message)
+		appliedStatus := metav1.ConditionFalse
+		appliedReason, appliedMessage := outcome.acceptedReason, outcome.message
+		if outcome.applied && applied {
+			appliedStatus, appliedReason, appliedMessage = metav1.ConditionTrue, "Applied", "pipeline config is in the applied ConfigMap"
 		}
-		if allRemoved {
-			controllerutil.RemoveFinalizer(pipeline, common.PipelineFinalizer)
-			if err := r.Update(ctx, pipeline); err != nil {
-				return err
-			}
+		setCondition(&conditions, outcome.pipeline.Generation, "Applied", appliedStatus, appliedReason, appliedMessage)
+		reloadedStatus := metav1.ConditionFalse
+		reloadedReason, message := outcome.reloadReason, outcome.reloadMessage
+		if message == "" {
+			message = reloadMessage
+		}
+		if outcome.accepted && outcome.applied && reloaded {
+			reloadedStatus, reloadedReason, message = metav1.ConditionTrue, "Reloaded", "Vector reports the applied config hash"
+		}
+		if reloadedReason == "" {
+			reloadedReason, message = outcome.acceptedReason, outcome.message
+		}
+		setCondition(&conditions, outcome.pipeline.Generation, "Reloaded", reloadedStatus, reloadedReason, message)
+		ready := outcome.accepted && outcome.applied && reloaded && targetResolved
+		readyStatus, readyReasonValue, readyMessageValue := metav1.ConditionFalse, "NotReady", "pipeline is not accepted, applied, and reloaded"
+		if ready {
+			readyStatus, readyReasonValue, readyMessageValue = metav1.ConditionTrue, "Ready", "pipeline config is active on the target"
+		}
+		setCondition(&conditions, outcome.pipeline.Generation, "Ready", readyStatus, readyReasonValue, readyMessageValue)
+		entry := loggingv1alpha1.VectorTargetConfigPipelineStatus{
+			Namespace:  outcome.pipeline.Namespace,
+			Name:       outcome.pipeline.Name,
+			Conditions: conditions,
+		}
+		entries = append(entries, entry)
+
+		pipeline := outcome.pipeline
+		pipeline.Status.ObservedGeneration = pipeline.Generation
+		pipeline.Status.Conditions = conditions
+		if outcome.applied && applied {
+			pipeline.Status.AppliedConfigHash = outcome.hash
+		} else if !outcome.accepted {
+			pipeline.Status.AppliedConfigHash = ""
+		}
+		if err := r.updatePipelineStatus(ctx, pipeline); err != nil {
+			return fmt.Errorf("update VectorPipeline status %s/%s: %w", pipeline.Namespace, pipeline.Name, err)
 		}
 	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Namespace != entries[j].Namespace {
+			return entries[i].Namespace < entries[j].Namespace
+		}
+		return entries[i].Name < entries[j].Name
+	})
+	config.Status.Pipelines = entries
+	config.Status.ObservedGeneration = config.Generation
 	return nil
 }
 
-func (r *DaemonSetReconciler) setCondition(pipeline *loggingv1alpha1.VectorPipeline, namespace, name, conditionType string, status metav1.ConditionStatus, reason, message string) {
-	target := r.getPipelineTarget(pipeline, namespace, name)
-	common.SetCondition(&target.Conditions, metav1.Condition{
-		Type: conditionType, Status: status, Reason: reason, Message: message,
-		ObservedGeneration: pipeline.Generation, LastTransitionTime: metav1.Now(),
-	})
-	r.putPipelineTarget(pipeline, target)
-	pipeline.Status.ObservedGeneration = pipeline.Generation
-	r.aggregateReady(pipeline)
-}
-
-func (r *DaemonSetReconciler) setPipelineTarget(pipeline *loggingv1alpha1.VectorPipeline, namespace, name, message, hash string) {
-	target := r.getPipelineTarget(pipeline, namespace, name)
-	hashChanged := target.AppliedConfigHash != hash
-	target.AppliedConfigHash = hash
-	target.Message = message
-	common.SetCondition(&target.Conditions, metav1.Condition{Type: "TargetResolved", Status: metav1.ConditionTrue, Reason: "Resolved", Message: "managed DaemonSet target resolved", ObservedGeneration: pipeline.Generation, LastTransitionTime: metav1.Now()})
-	common.SetCondition(&target.Conditions, metav1.Condition{Type: "Validated", Status: metav1.ConditionTrue, Reason: "Valid", Message: "Vector config validated", ObservedGeneration: pipeline.Generation, LastTransitionTime: metav1.Now()})
-	if hashChanged || findCondition(target.Conditions, "Applied") == nil || findCondition(target.Conditions, "Applied").Status != metav1.ConditionTrue {
-		target.LastAppliedTime = ptrTime(metav1.Now())
-	}
-	common.SetCondition(&target.Conditions, metav1.Condition{Type: "Applied", Status: metav1.ConditionTrue, Reason: "Applied", Message: message, ObservedGeneration: pipeline.Generation, LastTransitionTime: metav1.Now()})
-	r.putPipelineTarget(pipeline, target)
-	pipeline.Status.ObservedGeneration = pipeline.Generation
-	r.aggregateReady(pipeline)
-}
-
-func (r *DaemonSetReconciler) setPodCounts(pipeline *loggingv1alpha1.VectorPipeline, namespace, name string, ready, desired int32) {
-	target := r.getPipelineTarget(pipeline, namespace, name)
-	target.ReadyPods, target.DesiredPods = ready, desired
-	r.putPipelineTarget(pipeline, target)
-}
-
-func (r *DaemonSetReconciler) setReloadTime(pipeline *loggingv1alpha1.VectorPipeline, namespace, name string, timestamp *metav1.Time) {
-	target := r.getPipelineTarget(pipeline, namespace, name)
-	target.LastReloadTime = timestamp
-	r.putPipelineTarget(pipeline, target)
-}
-
-func (r *DaemonSetReconciler) getPipelineTarget(pipeline *loggingv1alpha1.VectorPipeline, namespace, name string) loggingv1alpha1.VectorPipelineTargetStatus {
-	for _, target := range pipeline.Status.Targets {
-		if target.Namespace == namespace && target.Name == name {
-			return target
-		}
-	}
-	return loggingv1alpha1.VectorPipelineTargetStatus{Namespace: namespace, Name: name}
-}
-
-func (r *DaemonSetReconciler) putPipelineTarget(pipeline *loggingv1alpha1.VectorPipeline, target loggingv1alpha1.VectorPipelineTargetStatus) {
-	for i := range pipeline.Status.Targets {
-		if pipeline.Status.Targets[i].Namespace == target.Namespace && pipeline.Status.Targets[i].Name == target.Name {
-			pipeline.Status.Targets[i] = target
-			sort.Slice(pipeline.Status.Targets, func(a, b int) bool {
-				if pipeline.Status.Targets[a].Namespace != pipeline.Status.Targets[b].Namespace {
-					return pipeline.Status.Targets[a].Namespace < pipeline.Status.Targets[b].Namespace
-				}
-				return pipeline.Status.Targets[a].Name < pipeline.Status.Targets[b].Name
-			})
-			return
-		}
-	}
-	pipeline.Status.Targets = append(pipeline.Status.Targets, target)
-	sort.Slice(pipeline.Status.Targets, func(a, b int) bool {
-		if pipeline.Status.Targets[a].Namespace != pipeline.Status.Targets[b].Namespace {
-			return pipeline.Status.Targets[a].Namespace < pipeline.Status.Targets[b].Namespace
-		}
-		return pipeline.Status.Targets[a].Name < pipeline.Status.Targets[b].Name
-	})
-}
-
-func (r *DaemonSetReconciler) aggregateReady(pipeline *loggingv1alpha1.VectorPipeline) {
-	allReady := len(pipeline.Spec.Targets) > 0
-	for _, reference := range pipeline.Spec.Targets {
-		target := r.getPipelineTarget(pipeline, reference.Namespace, reference.Name)
-		for _, typeName := range []string{"Applied", "Reloaded"} {
-			condition := findCondition(target.Conditions, typeName)
-			if condition == nil || condition.Status != metav1.ConditionTrue {
-				allReady = false
-			}
-		}
-	}
-	status, reason, message := metav1.ConditionFalse, "TargetsNotReady", "one or more targets are not applied and reloaded"
-	if allReady {
-		status, reason, message = metav1.ConditionTrue, "AllTargetsReady", "all targets are applied and reloaded"
-	}
-	common.SetCondition(&pipeline.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: pipeline.Generation, LastTransitionTime: metav1.Now()})
-	pipeline.Status.TargetCount = int32(len(pipeline.Spec.Targets))
-}
-
-func (r *DaemonSetReconciler) updatePipelineStatus(ctx context.Context, pipeline *loggingv1alpha1.VectorPipeline, namespace, name string) error {
+func (r *VectorTargetConfigReconciler) updatePipelineStatus(ctx context.Context, pipeline *loggingv1alpha1.VectorPipeline) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latest := &loggingv1alpha1.VectorPipeline{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: pipeline.Namespace, Name: pipeline.Name}, latest); err != nil {
@@ -607,21 +724,7 @@ func (r *DaemonSetReconciler) updatePipelineStatus(ctx context.Context, pipeline
 			return nil
 		}
 		previous := latest.DeepCopy()
-		if latest.Status.Targets == nil {
-			latest.Status.Targets = []loggingv1alpha1.VectorPipelineTargetStatus{}
-		}
-		if target := findTargetStatus(pipeline.Status.Targets, namespace, name); target != nil {
-			r.putPipelineTarget(latest, *target)
-		}
-		currentTargets := make([]loggingv1alpha1.VectorPipelineTargetStatus, 0, len(latest.Status.Targets))
-		for _, target := range latest.Status.Targets {
-			if targets.References(latest, target.Namespace, target.Name) {
-				currentTargets = append(currentTargets, target)
-			}
-		}
-		latest.Status.Targets = currentTargets
-		latest.Status.ObservedGeneration = pipeline.Status.ObservedGeneration
-		r.aggregateReady(latest)
+		latest.Status = pipeline.Status
 		if apiequality.Semantic.DeepEqual(previous.Status, latest.Status) {
 			return nil
 		}
@@ -629,55 +732,77 @@ func (r *DaemonSetReconciler) updatePipelineStatus(ctx context.Context, pipeline
 	})
 }
 
-func findCondition(conditions []metav1.Condition, conditionType string) *metav1.Condition {
-	for i := range conditions {
-		if conditions[i].Type == conditionType {
-			return &conditions[i]
+func (r *VectorTargetConfigReconciler) updateTargetConfigStatus(ctx context.Context, config *loggingv1alpha1.VectorTargetConfig) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &loggingv1alpha1.VectorTargetConfig{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: config.Namespace, Name: config.Name}, latest); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if latest.Generation != config.Generation {
+			return nil
+		}
+		previous := latest.DeepCopy()
+		latest.Status = config.Status
+		if apiequality.Semantic.DeepEqual(previous.Status, latest.Status) {
+			return nil
+		}
+		return r.Status().Update(ctx, latest)
+	})
+}
+
+func (r *VectorTargetConfigReconciler) markMissingTargetConfig(ctx context.Context, key types.NamespacedName) error {
+	pipelines, err := r.pipelinesForTargetConfig(ctx, key)
+	if err != nil {
+		return err
+	}
+	for i := range pipelines {
+		pipeline := &pipelines[i]
+		pipeline.Status.ObservedGeneration = pipeline.Generation
+		pipeline.Status.AppliedConfigHash = ""
+		pipeline.Status.Conditions = nil
+		setPipelineCondition(pipeline, "Accepted", metav1.ConditionFalse, "TargetConfigNotFound", fmt.Sprintf("VectorTargetConfig %s was not found", key))
+		setPipelineCondition(pipeline, "Applied", metav1.ConditionFalse, "TargetConfigNotFound", "referenced VectorTargetConfig was not found")
+		setPipelineCondition(pipeline, "Reloaded", metav1.ConditionFalse, "TargetConfigNotFound", "referenced VectorTargetConfig was not found")
+		setPipelineCondition(pipeline, "Ready", metav1.ConditionFalse, "TargetConfigNotFound", "referenced VectorTargetConfig was not found")
+		if err := r.updatePipelineStatus(ctx, pipeline); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func ptrTime(value metav1.Time) *metav1.Time { return &value }
-
-func findTargetStatus(targets []loggingv1alpha1.VectorPipelineTargetStatus, namespace, name string) *loggingv1alpha1.VectorPipelineTargetStatus {
-	for i := range targets {
-		if targets[i].Namespace == namespace && targets[i].Name == name {
-			return &targets[i]
+func (r *VectorTargetConfigReconciler) finalizeTargetConfig(ctx context.Context, config *loggingv1alpha1.VectorTargetConfig) error {
+	configMap := &corev1.ConfigMap{}
+	key := types.NamespacedName{Namespace: config.Spec.Target.Namespace, Name: config.Spec.ConfigMap.Name}
+	if err := r.Get(ctx, key, configMap); err == nil {
+		if err := r.Delete(ctx, configMap); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return err
+	}
+	outcomes, err := r.pipelineOutcomes(ctx, config)
+	if err != nil {
+		return err
+	}
+	for i := range outcomes {
+		outcomes[i].pipeline.Status = loggingv1alpha1.VectorPipelineStatus{}
+		if err := r.updatePipelineStatus(ctx, outcomes[i].pipeline); err != nil {
+			return err
 		}
 	}
-	return nil
+	controllerutil.RemoveFinalizer(config, common.TargetConfigFinalizer)
+	return r.Update(ctx, config)
 }
 
-func podIsReady(pod *corev1.Pod) bool {
-	for _, condition := range pod.Status.Conditions {
-		if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
-			return true
-		}
-	}
-	return false
-}
-
-func pipelineHasReloadedHash(pipeline *loggingv1alpha1.VectorPipeline, namespace, name, hash string) bool {
-	for _, target := range pipeline.Status.Targets {
-		if target.Namespace != namespace || target.Name != name || target.AppliedConfigHash != hash {
-			continue
-		}
-		condition := findCondition(target.Conditions, "Reloaded")
-		return condition != nil && condition.Status == metav1.ConditionTrue
-	}
-	return false
-}
-
-func (r *DaemonSetReconciler) debouncePipelines(key string, pipelines []*loggingv1alpha1.VectorPipeline) (time.Duration, bool) {
+func (r *VectorTargetConfigReconciler) debouncePipelines(key string, pipelines []loggingv1alpha1.VectorPipeline) (time.Duration, bool) {
 	if len(pipelines) == 0 {
 		return 0, false
 	}
 	parts := make([]string, 0, len(pipelines))
-	for _, pipeline := range pipelines {
-		targetKeys := targets.Keys(pipeline)
-		sort.Strings(targetKeys)
-		parts = append(parts, fmt.Sprintf("%s/%s:%d:%s:%t", pipeline.Namespace, pipeline.Name, pipeline.Generation, strings.Join(targetKeys, ","), !pipeline.DeletionTimestamp.IsZero()))
+	for i := range pipelines {
+		pipeline := &pipelines[i]
+		parts = append(parts, fmt.Sprintf("%s/%s:%d:%t", pipeline.Namespace, pipeline.Name, pipeline.Generation, !pipeline.DeletionTimestamp.IsZero()))
 	}
 	sort.Strings(parts)
 	fingerprint := strings.Join(parts, "|")
@@ -696,4 +821,94 @@ func (r *DaemonSetReconciler) debouncePipelines(key string, pipelines []*logging
 		return time.Until(state.until), true
 	}
 	return 0, false
+}
+
+func (r *VectorTargetConfigReconciler) setPipelineOutcome(outcomes []pipelineOutcome, pipeline *loggingv1alpha1.VectorPipeline, accepted bool, reason, message string) {
+	if outcome := findPipelineOutcome(outcomes, pipeline); outcome != nil {
+		outcome.accepted = accepted
+		outcome.acceptedReason = reason
+		outcome.message = message
+	}
+}
+
+func findPipelineOutcome(outcomes []pipelineOutcome, pipeline *loggingv1alpha1.VectorPipeline) *pipelineOutcome {
+	for i := range outcomes {
+		if outcomes[i].pipeline.Namespace == pipeline.Namespace && outcomes[i].pipeline.Name == pipeline.Name {
+			return &outcomes[i]
+		}
+	}
+	return nil
+}
+
+func pipelineFilename(pipeline *loggingv1alpha1.VectorPipeline) string {
+	return "rca-pipeline-" + pipeline.Namespace + "-" + pipeline.Name + ".yaml"
+}
+
+func setConfigCondition(config *loggingv1alpha1.VectorTargetConfig, conditionType string, status metav1.ConditionStatus, reason, message string) {
+	setCondition(&config.Status.Conditions, config.Generation, conditionType, status, reason, message)
+}
+
+func setPipelineCondition(pipeline *loggingv1alpha1.VectorPipeline, conditionType string, status metav1.ConditionStatus, reason, message string) {
+	setCondition(&pipeline.Status.Conditions, pipeline.Generation, conditionType, status, reason, message)
+}
+
+func setCondition(conditions *[]metav1.Condition, generation int64, conditionType string, status metav1.ConditionStatus, reason, message string) {
+	common.SetCondition(conditions, metav1.Condition{
+		Type: conditionType, Status: status, Reason: reason, Message: message,
+		ObservedGeneration: generation, LastTransitionTime: metav1.Now(),
+	})
+}
+
+func conditionStatus(value bool) metav1.ConditionStatus {
+	if value {
+		return metav1.ConditionTrue
+	}
+	return metav1.ConditionFalse
+}
+
+func readyReason(ready bool, targetReason, reloadReason string) string {
+	if ready {
+		return "Ready"
+	}
+	if targetReason != "Resolved" {
+		return targetReason
+	}
+	if reloadReason != "" {
+		return reloadReason
+	}
+	return "NotReady"
+}
+
+func readyMessage(ready bool, targetMessage, reloadMessage string) string {
+	if ready {
+		return "target config is applied and active"
+	}
+	if targetMessage != "" && targetMessage != "target DaemonSet and hot-reload configuration resolved" {
+		return targetMessage
+	}
+	return reloadMessage
+}
+
+func findCondition(conditions []metav1.Condition, conditionType string) *metav1.Condition {
+	for i := range conditions {
+		if conditions[i].Type == conditionType {
+			return &conditions[i]
+		}
+	}
+	return nil
+}
+
+func podIsReady(pod *corev1.Pod) bool {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *VectorTargetConfigReconciler) eventf(object runtime.Object, eventType, reason, messageFmt string, args ...any) {
+	if r.Recorder != nil {
+		r.Recorder.Eventf(object, eventType, reason, messageFmt, args...)
+	}
 }

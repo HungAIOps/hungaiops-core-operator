@@ -1,0 +1,10 @@
+// +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=logging.example.io,resources=vectorpipelines,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=logging.example.io,resources=vectorpipelines/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=logging.example.io,resources=vectortargetconfigs,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=logging.example.io,resources=vectortargetconfigs/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=logging.example.io,resources=vectortargetconfigs/finalizers,verbs=update
+package logging

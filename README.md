@@ -2,8 +2,9 @@
 
 RCA Operator is a modular-monolith Kubernetes operator: one manager process runs
 independent controllers, with communication between components reserved for
-their APIs and status. The initial `logging.example.io/v1alpha1` API synchronizes
-`VectorPipeline` resources into configuration for selected Vector DaemonSets.
+their APIs and status. The initial `logging.example.io/v1alpha1` API renders
+`VectorPipeline` resources into configuration for Vector DaemonSets managed by
+`VectorTargetConfig`.
 
 The module and API domain currently use the reserved `example` placeholders.
 Replace `github.com/example/rca-operator` and `example.io` consistently before
@@ -11,60 +12,73 @@ publishing or deploying this project.
 
 ## Logging controller
 
-The logging controller reconciles one DaemonSet at a time. It watches only
-DaemonSets labeled `rca.example.io/vector-managed: "true"`; it does not create
-or otherwise change the DaemonSet's pod spec, containers, or volumes. A
-`VectorPipeline` names one or more `{namespace, name}` targets. Cross-namespace
-targets are accepted only when the target DaemonSet's
-`rca.example.io/allowed-namespaces` annotation lists the pipeline namespace.
-Without that annotation, only pipelines in the DaemonSet's own namespace are
-allowed.
-VRL executes inside the privileged log agent; restrict pipeline write access
-and cross-namespace allow-lists to trusted teams.
+The logging controller reconciles one namespaced `VectorTargetConfig` at a
+time. It creates the named ConfigMap in the target DaemonSet's namespace even
+before that DaemonSet exists. The ConfigMap is mounted by the Vector chart at
+`/etc/vector`; the DaemonSet must also start Vector with `--config-dir` and
+`--watch-config`. The operator never modifies a DaemonSet or its pod template.
 
-Per-DaemonSet annotations:
+Install the operator first, then create the `VectorTargetConfig`, and only then
+install or upgrade the Vector chart. The target config and pipeline may live in
+an administrative namespace while the DaemonSet and ConfigMap live elsewhere.
+By default, only pipelines in the target config's namespace are allowed.
+Set `spec.allowedNamespaces` to explicitly allow additional pipeline
+namespaces.
 
-| Annotation | Values | Default |
-| --- | --- | --- |
-| `rca.example.io/reload-strategy` | `hot` or `rolling` | `hot` |
-| `rca.example.io/config-dir` | Vector config directory | `/etc/vector` |
-| `rca.example.io/allowed-namespaces` | Comma-separated namespaces | DaemonSet namespace only |
+Configure the Vector chart to mount the ConfigMap named in
+`VectorTargetConfig.spec.configMap.name`, for example:
 
-The user-managed DaemonSet mounts `<daemonset-name>-rca-config` as a whole
-directory (not with `subPath`) at the configured directory and starts Vector
-with `--config-dir <directory> --watch-config`. The operator writes `base.yaml`
-and one `pipeline-<namespace>-<name>.yaml` per valid pipeline. Component names
-are prefixed with `<pipeline-namespace>-<pipeline-name>-` to avoid collisions.
-Pipelines merge by ascending priority, then namespace and name.
+```yaml
+existingConfigMaps:
+  - vector-agent-a-config
+```
 
-Vector validates the combined config before application. If a single pipeline
-fails validation, that pipeline is excluded while valid pipelines remain
-eligible for application. A global or cross-pipeline validation failure retains
-the last known-good ConfigMap. ConfigMaps use server-side apply and an owner
-reference to their DaemonSet.
+`VectorTargetConfig.spec.vectorConfig` is optional. Its defaults provide
+`data_dir`, the Vector API, Kubernetes logs, host and internal metrics, and a
+Prometheus exporter. A user-supplied top-level key (`data_dir`, `api`,
+`sources`, or `sinks`) replaces that entire default key; it does not deep-merge
+with the default value. When no pipeline defines a sink, a `blackhole` sink is
+included so the generated config remains valid.
 
-`hot` reload relies on the Vector reloader/API integration updating pod
-annotation `rca.example.io/config-hash` to the active hash. Config changes to
-base/source or global Vector settings automatically use a rolling update
-instead. Rolling updates patch only the pod-template annotation
-`checksum/config`, so the DaemonSet's configured update strategy,
-`maxUnavailable`, and `minReadySeconds` remain authoritative. Configure
-Helm/ArgoCD to ignore the `checksum/config` pod-template annotation in diffs,
-otherwise GitOps may continuously revert operator-triggered rollouts.
+Each DaemonSet may have only one `VectorTargetConfig`; a later duplicate is
+reported with `TargetResolved=False, reason=DuplicateTarget`. Pipelines refer
+to one config using `spec.targetConfigRef`; its namespace defaults to the
+pipeline namespace. Pipelines may define transforms and sinks, but not global
+Vector settings. Component names that collide with a source or sink in the
+resolved base config are rejected.
 
-Phase 1 supports explicit `spec.targets` only. Label-based DaemonSet
-`targetSelector` and its mutually-exclusive CEL rule are deferred to phase 2.
-Log applicability selection is separate: `spec.selector` can filter by log
-labels and Kubernetes namespaces.
+The controller sorts pipelines by ascending priority, namespace, and name.
+It writes `00-base.yaml` plus one
+`rca-pipeline-<namespace>-<name>.yaml` per accepted pipeline. Component names
+are prefixed with `<pipeline-namespace>-<pipeline-name>-`. The log selector
+(`spec.selector`) filters applicable records independently of target
+authorization.
+
+Vector validates the merged config before application. A pipeline-specific
+validation failure excludes only that pipeline; a base or combined validation
+failure retains the last good ConfigMap. ConfigMaps use server-side apply with
+field manager `rca-operator`. Same-namespace ConfigMaps have an owner reference
+to their `VectorTargetConfig`; for cross-namespace targets, the config's
+finalizer explicitly deletes the ConfigMap because Kubernetes does not permit
+cross-namespace owner references.
+
+Reload is hot-only and relies on the configured Vector reloader/API integration
+reporting `rca.example.io/config-hash`. If `data_dir`, `api`, or `sources`
+change, the controller sets `RestartRequired=True`; it still does not patch
+the DaemonSet. `TargetResolved` reports when the ConfigMap is not mounted or
+the Vector container does not enable config-dir watching. Target config and
+pipeline statuses expose acceptance, application, reload, and readiness
+conditions; one invalid pipeline does not hide the status of the others.
 
 Enable the logging controller with `--enable-controllers=logging`; `all` is the
 default. Leader election is enabled. `make generate`, `make manifests`,
-`make test`, `make docker-build`, and `make deploy` provide the standard project
-workflow.
+`make test`, `make lint`, `make vet`, `make docker-build`, and `make deploy`
+provide the standard project workflow.
 
 ## Development
 
 The controller invokes `vector validate --no-environment --config-dir` before
 applying configuration. The runtime image therefore includes the pinned Vector
-CLI as well as the manager. Unit tests cover deterministic rendering, component
-prefixing, target allow-lists, and single-pipeline validation isolation.
+CLI as well as the manager. Unit tests cover default config merging,
+deterministic rendering, allow-listing, duplicate targets, reload requirements,
+and per-pipeline validation isolation.

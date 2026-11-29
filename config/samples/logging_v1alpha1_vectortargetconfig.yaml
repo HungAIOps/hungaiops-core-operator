@@ -1,0 +1,11 @@
+apiVersion: logging.example.io/v1alpha1
+kind: VectorTargetConfig
+metadata:
+  name: vector-agent-a
+  namespace: observability
+spec:
+  target:
+    namespace: vector-system
+    name: vector-agent-a
+  configMap:
+    name: vector-agent-a-config

@@ -5,11 +5,8 @@ metadata:
   namespace: observability
 spec:
   priority: 100
-  targets:
-  - namespace: vector-system
+  targetConfigRef:
     name: vector-agent-a
-  - namespace: vector-system
-    name: vector-agent-b
   transforms:
   - name: parse-json
     type: remap

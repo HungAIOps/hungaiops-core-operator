@@ -9,7 +9,10 @@ import (
 
 	loggingv1alpha1 "github.com/example/rca-operator/api/logging/v1alpha1"
 	"github.com/example/rca-operator/internal/common"
+	"k8s.io/apimachinery/pkg/runtime"
 )
+
+const BaseFilename = "00-base.yaml"
 
 type Result struct {
 	Files         map[string]string
@@ -17,7 +20,58 @@ type Result struct {
 	Hash          string
 }
 
-func Render(pipelines []*loggingv1alpha1.VectorPipeline) (Result, error) {
+func ResolveVectorConfig(raw runtime.RawExtension) (map[string]any, error) {
+	defaults := map[string]any{
+		"data_dir": "/vector-data-dir",
+		"api": map[string]any{
+			"enabled": true,
+			"address": "0.0.0.0:8686",
+		},
+		"sources": map[string]any{
+			"kubernetes_logs": map[string]any{"type": "kubernetes_logs"},
+			"host_metrics": map[string]any{
+				"type": "host_metrics",
+				"filesystem": map[string]any{
+					"devices":     map[string]any{"excludes": []any{"binfmt_misc"}},
+					"filesystems": map[string]any{"excludes": []any{"binfmt_misc"}},
+					"mountpoints": map[string]any{"excludes": []any{"*/proc/sys/fs/binfmt_misc"}},
+				},
+			},
+			"internal_metrics": map[string]any{"type": "internal_metrics"},
+		},
+		"sinks": map[string]any{
+			"prom_exporter": map[string]any{
+				"type":    "prometheus_exporter",
+				"inputs":  []any{"internal_metrics"},
+				"address": "0.0.0.0:9090",
+			},
+		},
+	}
+	if len(bytes.TrimSpace(raw.Raw)) == 0 && raw.Object == nil {
+		return defaults, nil
+	}
+	data := raw.Raw
+	if len(data) == 0 {
+		var err error
+		data, err = json.Marshal(raw.Object)
+		if err != nil {
+			return nil, fmt.Errorf("encode vectorConfig: %w", err)
+		}
+	}
+	var overrides map[string]any
+	if err := json.Unmarshal(data, &overrides); err != nil {
+		return nil, fmt.Errorf("decode vectorConfig: %w", err)
+	}
+	if overrides == nil {
+		return nil, fmt.Errorf("vectorConfig must be a JSON object")
+	}
+	for key, value := range overrides {
+		defaults[key] = value
+	}
+	return defaults, nil
+}
+
+func Render(vectorConfig map[string]any, pipelines []*loggingv1alpha1.VectorPipeline) (Result, error) {
 	ordered := append([]*loggingv1alpha1.VectorPipeline(nil), pipelines...)
 	sort.Slice(ordered, func(i, j int) bool {
 		if ordered[i].Spec.Priority != ordered[j].Spec.Priority {
@@ -29,16 +83,48 @@ func Render(pipelines []*loggingv1alpha1.VectorPipeline) (Result, error) {
 		return ordered[i].Name < ordered[j].Name
 	})
 
-	files := map[string]string{
-		"base.yaml": `{"sources":{"kubernetes_logs":{"type":"kubernetes_logs"}}}`,
+	base := make(map[string]any, len(vectorConfig))
+	for key, value := range vectorConfig {
+		base[key] = value
 	}
+	hasPipelineSink := false
+	for _, pipeline := range ordered {
+		if len(pipeline.Spec.Sinks) > 0 {
+			hasPipelineSink = true
+			break
+		}
+	}
+	if !hasPipelineSink {
+		if current, exists := base["sinks"]; !exists || current == nil {
+			base["sinks"] = map[string]any{}
+		}
+		if sinks, ok := base["sinks"].(map[string]any); ok {
+			copied := make(map[string]any, len(sinks)+1)
+			for key, value := range sinks {
+				copied[key] = value
+			}
+			if _, exists := copied["blackhole"]; !exists {
+				copied["blackhole"] = map[string]any{
+					"type": "blackhole", "inputs": []any{defaultSource(vectorConfig)},
+				}
+			}
+			base["sinks"] = copied
+		}
+	}
+
+	files := map[string]string{}
+	baseFile, err := marshalDeterministic(base)
+	if err != nil {
+		return Result{}, fmt.Errorf("render base config: %w", err)
+	}
+	files[BaseFilename] = baseFile
 	order := make([]string, 0, len(ordered))
 	for _, pipeline := range ordered {
-		name := "pipeline-" + pipeline.Namespace + "-" + pipeline.Name + ".yaml"
+		name := "rca-pipeline-" + pipeline.Namespace + "-" + pipeline.Name + ".yaml"
 		if _, exists := files[name]; exists {
 			return Result{}, fmt.Errorf("duplicate rendered pipeline filename %q", name)
 		}
-		rendered, err := renderPipeline(pipeline)
+		rendered, err := renderPipeline(pipeline, base)
 		if err != nil {
 			return Result{}, fmt.Errorf("render pipeline %s/%s: %w", pipeline.Namespace, pipeline.Name, err)
 		}
@@ -48,18 +134,27 @@ func Render(pipelines []*loggingv1alpha1.VectorPipeline) (Result, error) {
 	return Result{Files: files, PipelineOrder: order, Hash: common.HashFiles(files)}, nil
 }
 
-func renderPipeline(pipeline *loggingv1alpha1.VectorPipeline) (string, error) {
+func renderPipeline(pipeline *loggingv1alpha1.VectorPipeline, vectorConfig map[string]any) (string, error) {
 	prefix := pipeline.Namespace + "-" + pipeline.Name + "-"
 	entryName := prefix + "entry"
 	transforms := make(map[string]any, len(pipeline.Spec.Transforms)+1)
 	sinks := make(map[string]any, len(pipeline.Spec.Sinks))
-	entryInputs := []string{"kubernetes_logs"}
+	baseNames := make(map[string]struct{})
+	baseSources, _ := vectorConfig["sources"].(map[string]any)
 	transforms[entryName] = map[string]any{
 		"type":      "filter",
-		"inputs":    entryInputs,
+		"inputs":    []string{defaultSource(vectorConfig)},
 		"condition": selectorCondition(pipeline.Spec.Selector),
 	}
-
+	for _, section := range []string{"sources", "sinks"} {
+		components, _ := vectorConfig[section].(map[string]any)
+		for name := range components {
+			baseNames[name] = struct{}{}
+		}
+	}
+	if _, collides := baseNames["entry"]; collides {
+		return "", fmt.Errorf("component name %q collides with vectorConfig", "entry")
+	}
 	localNames := make(map[string]string, len(pipeline.Spec.Transforms))
 	for _, component := range pipeline.Spec.Transforms {
 		if component.Name == "" {
@@ -68,17 +163,28 @@ func renderPipeline(pipeline *loggingv1alpha1.VectorPipeline) (string, error) {
 		if component.Name == "entry" {
 			return "", fmt.Errorf("transform name %q is reserved", component.Name)
 		}
+		if _, exists := baseNames[component.Name]; exists {
+			return "", fmt.Errorf("component name %q collides with vectorConfig", component.Name)
+		}
 		if _, exists := localNames[component.Name]; exists {
 			return "", fmt.Errorf("duplicate component name %q", component.Name)
 		}
 		localNames[component.Name] = prefix + component.Name
+	}
+	for _, sink := range pipeline.Spec.Sinks {
+		if sink.Name == "" {
+			return "", fmt.Errorf("sink name must not be empty")
+		}
+		if _, exists := baseNames[sink.Name]; exists {
+			return "", fmt.Errorf("component name %q collides with vectorConfig", sink.Name)
+		}
 	}
 	for _, component := range pipeline.Spec.Transforms {
 		config, err := decodeConfig(component.Config.Raw)
 		if err != nil {
 			return "", fmt.Errorf("transform %q config: %w", component.Name, err)
 		}
-		inputs, err := resolveInputs(component.Inputs, entryName, localNames)
+		inputs, err := resolveInputs(component.Inputs, entryName, localNames, baseSources)
 		if err != nil {
 			return "", fmt.Errorf("transform %q: %w", component.Name, err)
 		}
@@ -87,14 +193,11 @@ func renderPipeline(pipeline *loggingv1alpha1.VectorPipeline) (string, error) {
 		transforms[prefix+component.Name] = config
 	}
 	for _, sink := range pipeline.Spec.Sinks {
-		if sink.Name == "" {
-			return "", fmt.Errorf("sink name must not be empty")
-		}
 		config, err := decodeConfig(sink.Config.Raw)
 		if err != nil {
 			return "", fmt.Errorf("sink %q config: %w", sink.Name, err)
 		}
-		inputs, err := resolveInputs(sink.Inputs, lastTransform(pipeline, entryName, prefix), localNames)
+		inputs, err := resolveInputs(sink.Inputs, lastTransform(pipeline, entryName, prefix), localNames, baseSources)
 		if err != nil {
 			return "", fmt.Errorf("sink %q: %w", sink.Name, err)
 		}
@@ -117,6 +220,23 @@ func renderPipeline(pipeline *loggingv1alpha1.VectorPipeline) (string, error) {
 	return marshalDeterministic(document)
 }
 
+func defaultSource(vectorConfig map[string]any) string {
+	const fallback = "kubernetes_logs"
+	sources, _ := vectorConfig["sources"].(map[string]any)
+	if _, exists := sources[fallback]; exists {
+		return fallback
+	}
+	names := make([]string, 0, len(sources))
+	for name := range sources {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if len(names) > 0 {
+		return names[0]
+	}
+	return fallback
+}
+
 func lastTransform(pipeline *loggingv1alpha1.VectorPipeline, entry, prefix string) string {
 	if len(pipeline.Spec.Transforms) == 0 {
 		return entry
@@ -124,7 +244,7 @@ func lastTransform(pipeline *loggingv1alpha1.VectorPipeline, entry, prefix strin
 	return prefix + pipeline.Spec.Transforms[len(pipeline.Spec.Transforms)-1].Name
 }
 
-func resolveInputs(inputs []string, defaultInput string, localNames map[string]string) ([]string, error) {
+func resolveInputs(inputs []string, defaultInput string, localNames map[string]string, baseSources map[string]any) ([]string, error) {
 	if len(inputs) == 0 {
 		return []string{defaultInput}, nil
 	}
@@ -132,7 +252,7 @@ func resolveInputs(inputs []string, defaultInput string, localNames map[string]s
 	for _, input := range inputs {
 		if prefixed, ok := localNames[input]; ok {
 			resolved = append(resolved, prefixed)
-		} else if input == "kubernetes_logs" {
+		} else if _, ok := baseSources[input]; ok {
 			resolved = append(resolved, input)
 		} else {
 			return nil, fmt.Errorf("input %q does not name a pipeline component or base source", input)

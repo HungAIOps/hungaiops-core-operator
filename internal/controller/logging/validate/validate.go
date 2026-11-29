@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/example/rca-operator/internal/controller/logging/render"
 )
 
 type Runner interface {
@@ -53,17 +55,17 @@ func Isolate(ctx context.Context, runner Runner, files map[string]string) (map[s
 	if err := runner.Validate(ctx, files); err == nil {
 		return map[string]error{}, nil
 	}
-	base, ok := files["base.yaml"]
+	base, ok := files[render.BaseFilename]
 	if !ok {
-		return nil, fmt.Errorf("rendered config has no base.yaml")
+		return nil, fmt.Errorf("rendered config has no %s", render.BaseFilename)
 	}
 	excluded := make(map[string]error)
-	validFiles := map[string]string{"base.yaml": base}
+	validFiles := map[string]string{render.BaseFilename: base}
 	for name, content := range files {
-		if name == "base.yaml" {
+		if name == render.BaseFilename {
 			continue
 		}
-		if err := runner.Validate(ctx, map[string]string{"base.yaml": base, name: content}); err != nil {
+		if err := runner.Validate(ctx, map[string]string{render.BaseFilename: base, name: content}); err != nil {
 			excluded[name] = err
 			continue
 		}

@@ -7,16 +7,12 @@ import (
 	"strings"
 
 	loggingv1alpha1 "github.com/example/rca-operator/api/logging/v1alpha1"
-	"github.com/example/rca-operator/internal/common"
 	loggingcontroller "github.com/example/rca-operator/internal/controller/logging"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -38,16 +34,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	cacheOptions := cache.Options{
-		ByObject: map[client.Object]cache.ByObject{
-			&appsv1.DaemonSet{}: {
-				Label: labels.Set{common.ManagedLabel: "true"}.AsSelector(),
-			},
-		},
-	}
 	manager, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
-		Cache:                  cacheOptions,
 		Metrics:                metricsserver.Options{BindAddress: ":8080"},
 		HealthProbeBindAddress: ":8081",
 		LeaderElection:         true,
@@ -58,7 +46,7 @@ func main() {
 		os.Exit(1)
 	}
 	if enabled["logging"] {
-		reconciler := &loggingcontroller.DaemonSetReconciler{
+		reconciler := &loggingcontroller.VectorTargetConfigReconciler{
 			Client:    manager.GetClient(),
 			APIReader: manager.GetAPIReader(),
 			Scheme:    manager.GetScheme(),

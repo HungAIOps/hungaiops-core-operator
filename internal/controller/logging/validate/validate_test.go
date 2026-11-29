@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/example/rca-operator/internal/controller/logging/render"
 )
 
 type fakeRunner struct {
@@ -30,9 +32,9 @@ func TestIsolateExcludesOnlyInvalidPipeline(t *testing.T) {
 		return false
 	}}
 	files := map[string]string{
-		"base.yaml":                 `{"sources":{"kubernetes_logs":{"type":"kubernetes_logs"}}}`,
-		"pipeline-team-good.yaml":   `{"transforms":{"good":{"type":"remap"}}}`,
-		"pipeline-team-broken.yaml": `{"transforms":{"bad":{"type":"invalid"}}}`,
+		render.BaseFilename:             `{"sources":{"kubernetes_logs":{"type":"kubernetes_logs"}}}`,
+		"rca-pipeline-team-good.yaml":   `{"transforms":{"good":{"type":"remap"}}}`,
+		"rca-pipeline-team-broken.yaml": `{"transforms":{"bad":{"type":"invalid"}}}`,
 	}
 	excluded, err := Isolate(context.Background(), runner, files)
 	if err != nil {
@@ -41,7 +43,7 @@ func TestIsolateExcludesOnlyInvalidPipeline(t *testing.T) {
 	if len(excluded) != 1 {
 		t.Fatalf("excluded %d pipelines, want 1", len(excluded))
 	}
-	if _, ok := excluded["pipeline-team-broken.yaml"]; !ok {
+	if _, ok := excluded["rca-pipeline-team-broken.yaml"]; !ok {
 		t.Fatal("invalid pipeline was not isolated")
 	}
 	if runner.calls != 4 {
@@ -52,8 +54,8 @@ func TestIsolateExcludesOnlyInvalidPipeline(t *testing.T) {
 func TestIsolateReturnsImmediatelyWhenFullConfigIsValid(t *testing.T) {
 	runner := &fakeRunner{}
 	excluded, err := Isolate(context.Background(), runner, map[string]string{
-		"base.yaml":               `{"sources":{}}`,
-		"pipeline-team-good.yaml": `{"transforms":{}}`,
+		render.BaseFilename:           `{"sources":{}}`,
+		"rca-pipeline-team-good.yaml": `{"transforms":{}}`,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -65,12 +67,12 @@ func TestIsolateReturnsImmediatelyWhenFullConfigIsValid(t *testing.T) {
 
 func TestIsolateReportsCrossPipelineValidationFailure(t *testing.T) {
 	runner := &fakeRunner{fail: func(files map[string]string) bool {
-		return files["pipeline-team-a.yaml"] != "" && files["pipeline-team-b.yaml"] != ""
+		return files["rca-pipeline-team-a.yaml"] != "" && files["rca-pipeline-team-b.yaml"] != ""
 	}}
 	excluded, err := Isolate(context.Background(), runner, map[string]string{
-		"base.yaml":            `{"sources":{}}`,
-		"pipeline-team-a.yaml": `{"transforms":{}}`,
-		"pipeline-team-b.yaml": `{"transforms":{}}`,
+		render.BaseFilename:        `{"sources":{}}`,
+		"rca-pipeline-team-a.yaml": `{"transforms":{}}`,
+		"rca-pipeline-team-b.yaml": `{"transforms":{}}`,
 	})
 	if err == nil {
 		t.Fatal("Isolate() succeeded; want combined validation error")
@@ -82,7 +84,7 @@ func TestIsolateReportsCrossPipelineValidationFailure(t *testing.T) {
 
 func TestIsolateRequiresBaseConfigAfterValidationFailure(t *testing.T) {
 	runner := &fakeRunner{fail: func(map[string]string) bool { return true }}
-	if _, err := Isolate(context.Background(), runner, map[string]string{"pipeline-team-app.yaml": `{}`}); err == nil {
-		t.Fatal("Isolate() succeeded without base.yaml")
+	if _, err := Isolate(context.Background(), runner, map[string]string{"rca-pipeline-team-app.yaml": `{}`}); err == nil {
+		t.Fatal("Isolate() succeeded without base config")
 	}
 }
