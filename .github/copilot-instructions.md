@@ -46,6 +46,7 @@ Add a future component as its own API group and `internal/controller/<component>
 - Use Ginkgo/envtest for Kubernetes reconciliation behavior; the envtest flow should cover target removal and missing DaemonSets.
 - Run `make test` for generated manifests, unit tests, and envtest. Also run `make lint` and `make vet` for Go changes.
 - Run `make docker-build` when changing the Dockerfile or runtime image. The operator image must include the Vector CLI used by `vector validate`.
+- Run `make validate-chart` for any changes under `deploy/chart/`.
 - Do not claim a check passed if it was skipped or could not run; state the limitation plainly.
 
 ## LLM Token Usage Rules

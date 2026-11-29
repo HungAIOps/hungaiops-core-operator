@@ -2,8 +2,9 @@ IMG ?= controller:latest
 CONTROLLER_GEN ?= go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.16.5
 ENVTEST ?= go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.19
 ENVTEST_K8S_VERSION ?= 1.31.x
+CHART_DIR ?= deploy/chart
 
-.PHONY: generate manifests fmt lint vet test docker-build deploy
+.PHONY: generate manifests fmt lint vet test docker-build deploy validate-chart
 
 generate:
 	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt" paths="./..."
@@ -28,3 +29,12 @@ docker-build:
 
 deploy: manifests
 	kubectl apply -k config/default
+
+validate-chart:
+	yamllint -c .yamllint.yaml $(CHART_DIR)/Chart.yaml $(CHART_DIR)/values.yaml
+	helm lint $(CHART_DIR) --strict
+	@set -eu; \
+		rendered="$$(mktemp --suffix=.yaml)"; \
+		trap 'rm -f "$$rendered"' EXIT; \
+		helm template test "$(CHART_DIR)" > "$$rendered"; \
+		kubeconform -strict -summary -ignore-missing-schemas "$$rendered"

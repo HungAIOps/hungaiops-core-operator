@@ -1,0 +1,24 @@
+{{- if .Values.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "rca-operator.fullname" . }}
+  labels:
+    {{- include "rca-operator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps", "pods", "events"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["logging.example.io"]
+    resources: ["vectorpipelines"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["logging.example.io"]
+    resources: ["vectorpipelines/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["logging.example.io"]
+    resources: ["vectorpipelines/finalizers"]
+    verbs: ["update"]
+{{- end }}
