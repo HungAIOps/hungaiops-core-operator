@@ -1,0 +1,11 @@
+resources:
+- ../crd
+- ../rbac
+- namespace.yaml
+- manager.yaml
+- service_account.yaml
+- role_binding.yaml
+images:
+- name: controller
+  newName: controller
+  newTag: latest

@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vector-agent-a
+  namespace: vector-system
+  labels:
+    app: vector-agent-a
+    rca.example.io/vector-managed: "true"
+  annotations:
+    rca.example.io/reload-strategy: rolling
+    rca.example.io/config-dir: /etc/vector
+    rca.example.io/allowed-namespaces: observability
+spec:
+  selector:
+    matchLabels:
+      app: vector-agent-a
+  template:
+    metadata:
+      labels:
+        app: vector-agent-a
+    spec:
+      containers:
+      - name: vector
+        image: timberio/vector:0.43.1-debian
+        args: ["--config-dir", "/etc/vector", "--watch-config"]
+        volumeMounts:
+        - name: vector-config
+          mountPath: /etc/vector
+      volumes:
+      - name: vector-config
+        configMap:
+          name: vector-agent-a-rca-config
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vector-agent-b
+  namespace: vector-system
+  labels:
+    app: vector-agent-b
+    rca.example.io/vector-managed: "true"
+  annotations:
+    rca.example.io/reload-strategy: rolling
+    rca.example.io/config-dir: /etc/vector
+    rca.example.io/allowed-namespaces: observability
+spec:
+  selector:
+    matchLabels:
+      app: vector-agent-b
+  template:
+    metadata:
+      labels:
+        app: vector-agent-b
+    spec:
+      containers:
+      - name: vector
+        image: timberio/vector:0.43.1-debian
+        args: ["--config-dir", "/etc/vector", "--watch-config"]
+        volumeMounts:
+        - name: vector-config
+          mountPath: /etc/vector
+      volumes:
+      - name: vector-config
+        configMap:
+          name: vector-agent-b-rca-config

@@ -1,0 +1,36 @@
+apiVersion: logging.example.io/v1alpha1
+kind: VectorPipeline
+metadata:
+  name: application-logs
+  namespace: observability
+spec:
+  priority: 100
+  targets:
+  - namespace: vector-system
+    name: vector-agent-a
+  - namespace: vector-system
+    name: vector-agent-b
+  transforms:
+  - name: parse-json
+    type: remap
+    config:
+      source: |
+        . = parse_json!(.message)
+        .level = .level
+        .service = .service
+  - name: drop-debug
+    type: filter
+    inputs: [parse-json]
+    config:
+      condition: '.level != "debug"'
+  sinks:
+  - name: loki
+    type: loki
+    inputs: [drop-debug]
+    config:
+      endpoint: http://loki.observability.svc:3100
+      encoding:
+        codec: json
+      labels:
+        service: "{{ service }}"
+        level: "{{ level }}"

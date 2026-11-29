@@ -1,0 +1,5 @@
+/bin/
+/dist/
+/coverage.out
+/testbin
+/config/default/manager_auth_proxy_patch.yaml

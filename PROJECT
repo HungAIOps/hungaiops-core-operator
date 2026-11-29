@@ -1,0 +1,14 @@
+domain: example.io
+layout:
+- go.kubebuilder.io/v4
+- multigroup
+projectName: rca-operator
+repo: github.com/example/rca-operator
+resources:
+- group: logging
+  kind: VectorPipeline
+  version: v1alpha1
+  namespaced: true
+  path: api/logging/v1alpha1
+  controller: true
+version: "3"
