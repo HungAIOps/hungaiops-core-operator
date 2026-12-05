@@ -2,17 +2,13 @@ name: Build and publish image
 
 on:
   push:
-    tags:
-      - "*"
+    branches:
+      - main
   workflow_dispatch:
     inputs:
-      ref:
-        description: Git ref, branch, or commit to build
-        required: false
-        type: string
-      image_tag:
-        description: Optional image tag; defaults to the VERSION file
-        required: false
+      branch:
+        description: Branch to build
+        required: true
         type: string
 
 permissions:
@@ -27,7 +23,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/heads/{0}', inputs.branch) || github.sha }}
 
       - name: Determine image name
         id: image
@@ -40,17 +36,16 @@ jobs:
       - name: Determine image tag
         id: tag
         env:
-          INPUT_TAG: ${{ inputs.image_tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [[ -n "$INPUT_TAG" ]]; then
-            tag="$INPUT_TAG"
-          else
-            if [[ ! -f VERSION ]]; then
-              echo "VERSION file not found and no custom image tag was provided" >&2
-              exit 1
-            fi
-            tag="$(cat VERSION)"
+          if [[ ! -f VERSION ]]; then
+            echo "VERSION file not found" >&2
+            exit 1
+          fi
+          tag="$(cat VERSION)"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="${tag}-dev-$(git rev-parse --short=7 HEAD)"
           fi
 
           if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
@@ -69,6 +64,31 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+
+      - name: Check release tag does not exist
+        if: github.event_name == 'push'
+        env:
+          REPOSITORY: ${{ github.repository }}
+          IMAGE_TAG: ${{ steps.tag.outputs.value }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repository="${REPOSITORY,,}"
+          token="$(curl --fail --silent --show-error --get \
+            --user "$REGISTRY_USER:$REGISTRY_PASSWORD" \
+            --data-urlencode "service=ghcr.io" \
+            --data-urlencode "scope=repository:${repository}:pull" \
+            https://ghcr.io/token | jq -er '.token')"
+          status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --head -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "https://ghcr.io/v2/${repository}/manifests/${IMAGE_TAG}")"
+          case "$status" in
+            404) echo "Release tag $IMAGE_TAG is available" ;;
+            200) echo "Release tag $IMAGE_TAG already exists" >&2; exit 1 ;;
+            *) echo "Unable to check release tag $IMAGE_TAG (HTTP $status)" >&2; exit 1 ;;
+          esac
 
       - name: Build and push image
         uses: docker/build-push-action@v6

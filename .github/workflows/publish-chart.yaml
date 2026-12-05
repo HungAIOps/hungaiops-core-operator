@@ -2,25 +2,13 @@ name: Publish Helm chart
 
 on:
   push:
-    tags:
-      - "*"
+    branches:
+      - main
   workflow_dispatch:
     inputs:
-      ref:
-        description: Git ref, branch, or commit to package
-        required: false
-        type: string
-      channel:
-        description: Prerelease channel when no chart version is specified
+      branch:
+        description: Branch to package
         required: true
-        default: develop
-        type: choice
-        options:
-          - develop
-          - temporary
-      chart_version:
-        description: Optional Helm chart version (for example, 1.14.1-develop.1)
-        required: false
         type: string
 
 permissions:
@@ -38,7 +26,7 @@ jobs:
       - name: Check out chart source
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/heads/{0}', inputs.branch) || github.sha }}
 
       - name: Set up Helm
         uses: azure/setup-helm@v4
@@ -47,20 +35,15 @@ jobs:
         id: version
         env:
           EVENT_NAME: ${{ github.event_name }}
-          TAG_NAME: ${{ github.ref_name }}
-          INPUT_VERSION: ${{ inputs.chart_version }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            version="${TAG_NAME#v}"
-          elif [[ -n "$INPUT_VERSION" ]]; then
-            version="$INPUT_VERSION"
-          else
-            version="$(helm show chart "$CHART_PATH" | awk -F ': ' '$1 == "version" { print $2 }' | tr -d '"'"'"' ')"
-            if [[ -z "$version" ]]; then
-              echo "Could not read version from $CHART_PATH/Chart.yaml" >&2
-              exit 1
-            fi
+          version="$(helm show chart "$CHART_PATH" | awk -F ': ' '$1 == "version" { print $2 }' | tr -d '"'"'"' ')"
+          if [[ -z "$version" ]]; then
+            echo "Could not read version from $CHART_PATH/Chart.yaml" >&2
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            version="${version}-dev-$(git rev-parse --short=7 HEAD)"
           fi
 
           echo "Using chart version: $version"
@@ -81,6 +64,44 @@ jobs:
           echo "name=$chart_name" >> "$GITHUB_OUTPUT"
           echo "owner=${REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
 
+      - name: Log in to GitHub Container Registry
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$REGISTRY_PASSWORD" | \
+            helm registry login "$REGISTRY" \
+              --username "$REGISTRY_USER" \
+              --password-stdin
+
+      - name: Check release version does not exist
+        if: github.event_name == 'push'
+        env:
+          OWNER: ${{ steps.chart.outputs.owner }}
+          CHART: ${{ steps.chart.outputs.name }}
+          CHART_VERSION: ${{ steps.version.outputs.value }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repository="${OWNER}/${CHART}"
+          tag="${CHART_VERSION//+/_}"
+          token="$(curl --fail --silent --show-error --get \
+            --user "$REGISTRY_USER:$REGISTRY_PASSWORD" \
+            --data-urlencode "service=ghcr.io" \
+            --data-urlencode "scope=repository:${repository}:pull" \
+            https://ghcr.io/token | jq -er '.token')"
+          status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --head -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "https://ghcr.io/v2/${repository}/manifests/${tag}")"
+          case "$status" in
+            404) echo "Chart version $CHART_VERSION is available" ;;
+            200) echo "Chart version $CHART_VERSION already exists" >&2; exit 1 ;;
+            *) echo "Unable to check chart version $CHART_VERSION (HTTP $status)" >&2; exit 1 ;;
+          esac
+
       - name: Lint and package chart
         env:
           CHART_VERSION: ${{ steps.version.outputs.value }}
@@ -88,14 +109,6 @@ jobs:
           set -euo pipefail
           helm lint "$CHART_PATH"
           helm package "$CHART_PATH" --destination dist --version "$CHART_VERSION"
-
-      - name: Log in to GitHub Container Registry
-        run: |
-          set -euo pipefail
-          echo "${{ github.token }}" | \
-            helm registry login "$REGISTRY" \
-              --username "${{ github.actor }}" \
-              --password-stdin
 
       - name: Push chart to GitHub Container Registry
         env:

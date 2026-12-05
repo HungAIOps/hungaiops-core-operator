@@ -1,4 +1,4 @@
-domain: example.io
+domain: hungaiops.io
 layout:
 - go.kubebuilder.io/v4
 - multigroup

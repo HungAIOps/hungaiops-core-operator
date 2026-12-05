@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.16.5
-  name: vectortargetconfigs.logging.example.io
+  name: vectortargetconfigs.logging.hungaiops.io
 spec:
-  group: logging.example.io
+  group: logging.hungaiops.io
   names:
     kind: VectorTargetConfig
     listKind: VectorTargetConfigList

@@ -1,3 +1,3 @@
 resources:
-- bases/logging.example.io_vectorpipelines.yaml
-- bases/logging.example.io_vectortargetconfigs.yaml
+- bases/logging.hungaiops.io_vectorpipelines.yaml
+- bases/logging.hungaiops.io_vectortargetconfigs.yaml

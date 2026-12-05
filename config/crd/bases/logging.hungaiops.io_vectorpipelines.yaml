@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.16.5
-  name: vectorpipelines.logging.example.io
+  name: vectorpipelines.logging.hungaiops.io
 spec:
-  group: logging.example.io
+  group: logging.hungaiops.io
   names:
     kind: VectorPipeline
     listKind: VectorPipelineList
