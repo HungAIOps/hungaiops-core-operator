@@ -3,7 +3,7 @@ package reload
 import (
 	"encoding/json"
 
-	"github.com/example/rca-operator/internal/controller/logging/render"
+	"github.com/example/rca-operator/internal/controller/vectorpipeline/render"
 )
 
 func RestartRequired(previous, next map[string]string) bool {

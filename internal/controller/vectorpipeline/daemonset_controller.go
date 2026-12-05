@@ -1,4 +1,4 @@
-package logging
+package vectorpipeline
 
 import (
 	"context"
@@ -11,10 +11,10 @@ import (
 
 	loggingv1alpha1 "github.com/example/rca-operator/api/logging/v1alpha1"
 	"github.com/example/rca-operator/internal/common"
-	"github.com/example/rca-operator/internal/controller/logging/reload"
-	"github.com/example/rca-operator/internal/controller/logging/render"
-	"github.com/example/rca-operator/internal/controller/logging/targets"
-	validateconfig "github.com/example/rca-operator/internal/controller/logging/validate"
+	"github.com/example/rca-operator/internal/controller/vectorpipeline/reload"
+	"github.com/example/rca-operator/internal/controller/vectorpipeline/render"
+	"github.com/example/rca-operator/internal/controller/vectorpipeline/targets"
+	validateconfig "github.com/example/rca-operator/internal/controller/vectorpipeline/validate"
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"

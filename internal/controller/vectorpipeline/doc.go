@@ -7,4 +7,4 @@
 // +kubebuilder:rbac:groups=logging.hungaiops.io,resources=vectortargetconfigs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=logging.hungaiops.io,resources=vectortargetconfigs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=logging.hungaiops.io,resources=vectortargetconfigs/finalizers,verbs=update
-package logging
+package vectorpipeline

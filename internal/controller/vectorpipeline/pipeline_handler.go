@@ -1,10 +1,10 @@
-package logging
+package vectorpipeline
 
 import (
 	"context"
 
 	loggingv1alpha1 "github.com/example/rca-operator/api/logging/v1alpha1"
-	"github.com/example/rca-operator/internal/controller/logging/targets"
+	"github.com/example/rca-operator/internal/controller/vectorpipeline/targets"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"

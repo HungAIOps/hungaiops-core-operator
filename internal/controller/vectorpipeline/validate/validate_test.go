@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/example/rca-operator/internal/controller/logging/render"
+	"github.com/example/rca-operator/internal/controller/vectorpipeline/render"
 )
 
 type fakeRunner struct {

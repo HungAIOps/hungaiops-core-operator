@@ -8,8 +8,8 @@ import (
 
 	loggingv1alpha1 "github.com/example/rca-operator/api/logging/v1alpha1"
 	logminerv1alpha1 "github.com/example/rca-operator/api/logminer/v1alpha1"
-	loggingcontroller "github.com/example/rca-operator/internal/controller/logging"
 	logminercontroller "github.com/example/rca-operator/internal/controller/logminer"
+	vectorpipelinecontroller "github.com/example/rca-operator/internal/controller/vectorpipeline"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -49,7 +49,7 @@ func main() {
 		os.Exit(1)
 	}
 	if enabled["logging"] {
-		reconciler := &loggingcontroller.VectorTargetConfigReconciler{
+		reconciler := &vectorpipelinecontroller.VectorTargetConfigReconciler{
 			Client:    manager.GetClient(),
 			APIReader: manager.GetAPIReader(),
 			Scheme:    manager.GetScheme(),
