@@ -35,8 +35,9 @@ existingConfigMaps:
 `data_dir`, the Vector API, Kubernetes logs, host and internal metrics, and a
 Prometheus exporter. A user-supplied top-level key (`data_dir`, `api`,
 `sources`, or `sinks`) replaces that entire default key; it does not deep-merge
-with the default value. When no pipeline defines a sink, a `blackhole` sink is
-included so the generated config remains valid.
+with the default value. The default Prometheus exporter provides a sink when no
+pipeline defines one. If you override `sinks`, ensure the resulting configuration
+has at least one sink.
 
 Each DaemonSet may have only one `VectorTargetConfig`; a later duplicate is
 reported with `TargetResolved=False, reason=DuplicateTarget`. Pipelines refer

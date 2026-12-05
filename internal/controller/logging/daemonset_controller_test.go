@@ -90,6 +90,37 @@ func TestResolveTargetRequiresConfigMapMountAndHotReloadArgs(t *testing.T) {
 	}
 }
 
+func TestConfigMapMounted(t *testing.T) {
+	direct := corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "vector-config"}}}
+	projected := corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+		{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "other"}}},
+		{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "vector-config"}}},
+	}}}
+	tests := []struct {
+		name                                string
+		source                              corev1.VolumeSource
+		mountName, mountPath, configMapName string
+		want                                bool
+	}{
+		{"direct", direct, "config", "/etc/vector", "vector-config", true},
+		{"projected with trailing slash", projected, "config", "/etc/vector/", "vector-config", true},
+		{"different configmap", projected, "config", "/etc/vector", "another-config", false},
+		{"wrong volume", projected, "other", "/etc/vector", "vector-config", false},
+		{"wrong path", projected, "config", "/etc/other", "vector-config", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ds := &appsv1.DaemonSet{Spec: appsv1.DaemonSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Volumes:    []corev1.Volume{{Name: "config", VolumeSource: tt.source}},
+				Containers: []corev1.Container{{VolumeMounts: []corev1.VolumeMount{{Name: tt.mountName, MountPath: tt.mountPath}}}},
+			}}}}
+			if got := configMapMounted(ds, tt.configMapName); got != tt.want {
+				t.Errorf("configMapMounted() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestMarkMissingTargetConfigSetsPipelineAcceptedFalse(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := loggingv1alpha1.AddToScheme(scheme); err != nil {

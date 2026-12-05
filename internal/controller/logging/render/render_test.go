@@ -86,7 +86,7 @@ func TestRenderIsDeterministicAndPrefixesComponents(t *testing.T) {
 	}
 }
 
-func TestRenderAddsBlackholeWhenNoPipelineDefinesSink(t *testing.T) {
+func TestRenderKeepsPrometheusSinkWhenNoPipelineDefinesSink(t *testing.T) {
 	config, err := ResolveVectorConfig(runtime.RawExtension{})
 	if err != nil {
 		t.Fatal(err)
@@ -100,9 +100,8 @@ func TestRenderAddsBlackholeWhenNoPipelineDefinesSink(t *testing.T) {
 		t.Fatal(err)
 	}
 	sinks := base["sinks"].(map[string]any)
-	blackhole, ok := sinks["blackhole"].(map[string]any)
-	if !ok || blackhole["type"] != "blackhole" {
-		t.Fatalf("blackhole sink = %#v", sinks["blackhole"])
+	if len(sinks) != 1 || sinks["prom_exporter"] == nil {
+		t.Fatalf("sinks = %#v, want only prom_exporter", sinks)
 	}
 }
 
@@ -129,14 +128,7 @@ func TestRenderUsesOverriddenBaseSource(t *testing.T) {
 	if got := entry["inputs"].([]any)[0]; got != "custom" {
 		t.Fatalf("entry input = %v, want custom", got)
 	}
-	var base map[string]any
-	if err := json.Unmarshal([]byte(result.Files[BaseFilename]), &base); err != nil {
-		t.Fatal(err)
-	}
-	blackhole := base["sinks"].(map[string]any)["blackhole"].(map[string]any)
-	if got := blackhole["inputs"].([]any)[0]; got != "custom" {
-		t.Fatalf("blackhole input = %v, want custom", got)
-	}
+
 }
 
 func TestRenderRejectsPipelineNameCollidingWithVectorConfig(t *testing.T) {
@@ -190,9 +182,12 @@ func TestRenderSortsByPriorityThenNamespaceAndName(t *testing.T) {
 func TestSelectorNamespacesAreAlternativeMatches(t *testing.T) {
 	condition := selectorCondition(&loggingv1alpha1.PipelineSelector{
 		Namespaces: []string{"team-a", "team-b"},
-		Labels:     map[string]string{"app": "api"},
+		Labels:     map[string]string{"app.kubernetes.io/name": "api"},
 	})
 	if !strings.Contains(condition, " || ") || !strings.Contains(condition, " && ") {
 		t.Fatalf("expected namespace alternatives combined with label matches, got %q", condition)
+	}
+	if !strings.Contains(condition, `.kubernetes.pod_labels."app.kubernetes.io/name" == "api"`) {
+		t.Fatalf("expected a quoted VRL path for the label, got %q", condition)
 	}
 }
