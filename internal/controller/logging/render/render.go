@@ -269,7 +269,7 @@ func selectorCondition(selector *loggingv1alpha1.PipelineSelector) string {
 	}
 	sort.Strings(labelKeys)
 	for _, key := range labelKeys {
-		conditions = append(conditions, fmt.Sprintf(`.kubernetes.pod_labels[%q] == %q`, key, selector.Labels[key]))
+		conditions = append(conditions, fmt.Sprintf(`.kubernetes.pod_labels.%q == %q`, key, selector.Labels[key]))
 	}
 	if len(conditions) == 0 {
 		return "true"
