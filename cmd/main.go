@@ -7,7 +7,9 @@ import (
 	"strings"
 
 	loggingv1alpha1 "github.com/example/rca-operator/api/logging/v1alpha1"
+	logminerv1alpha1 "github.com/example/rca-operator/api/logminer/v1alpha1"
 	loggingcontroller "github.com/example/rca-operator/internal/controller/logging"
+	logminercontroller "github.com/example/rca-operator/internal/controller/logminer"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -28,6 +30,7 @@ func main() {
 	utilruntime.Must(corev1.AddToScheme(scheme))
 	utilruntime.Must(appsv1.AddToScheme(scheme))
 	utilruntime.Must(loggingv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(logminerv1alpha1.AddToScheme(scheme))
 
 	enabled, err := parseControllers(enabledControllers)
 	if err != nil {
@@ -54,6 +57,12 @@ func main() {
 		}
 		if err := reconciler.SetupWithManager(manager); err != nil {
 			ctrl.Log.Error(err, "unable to create logging controller")
+			os.Exit(1)
+		}
+	}
+	if enabled["logminer"] {
+		if err := (&logminercontroller.Reconciler{Client: manager.GetClient(), Scheme: manager.GetScheme()}).SetupWithManager(manager); err != nil {
+			ctrl.Log.Error(err, "unable to create logminer controller")
 			os.Exit(1)
 		}
 	}
@@ -84,7 +93,7 @@ func parseControllers(value string) (map[string]bool, error) {
 			all = true
 			continue
 		}
-		if name != "logging" {
+		if name != "logging" && name != "logminer" {
 			return nil, fmt.Errorf("unknown controller group %q", name)
 		}
 		names = append(names, name)
@@ -94,7 +103,7 @@ func parseControllers(value string) (map[string]bool, error) {
 		return nil, fmt.Errorf("\"all\" cannot be combined with named controllers")
 	}
 	if all {
-		return map[string]bool{"logging": true}, nil
+		return map[string]bool{"logging": true, "logminer": true}, nil
 	}
 	return enabled, nil
 }

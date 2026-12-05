@@ -81,3 +81,24 @@ applying configuration. The runtime image therefore includes the pinned Vector
 CLI as well as the manager. Unit tests cover default config merging,
 deterministic rendering, allow-listing, duplicate targets, reload requirements,
 and per-pipeline validation isolation.
+
+## LogMiner (alpha)
+
+The `logminer` controller manages a worker and learner Deployment and metrics
+Service from a namespaced `LogMiner` resource. See
+`config/samples/logminer_v1alpha1_logminer.yaml` and the design in
+`docs/plan/log-miner-crd-plan.md`. Create the referenced Redis Secret in the
+same namespace, with a `url` key containing a Redis URL. Kafka topics and
+Redis data are external and are not deleted with the resource. Use distinct
+Kafka topics/groups and isolated Redis storage for independent installations.
+Keep the miss topic partition count fixed while processing; messages may be
+processed more than once after retries or rebalances.
+
+The two roles share mining configuration and image. Replica counts, Deployment
+strategy and pod template can be set per role. Changes to topic/group identity,
+Drain settings, masking or Redis destination require a planned migration and
+are blocked. Metrics are exposed through role-specific Services on port 8000
+by default. Deployment readiness does not establish Kafka/Redis connectivity;
+the application currently has no health endpoint. Helm does not automatically
+upgrade CRDs from its `crds/` directory: apply updated CRDs before upgrading
+the chart.

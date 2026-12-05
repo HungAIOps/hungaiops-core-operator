@@ -17,4 +17,10 @@ resources:
   namespaced: true
   path: api/logging/v1alpha1
   controller: true
+- group: logminer
+  kind: LogMiner
+  version: v1alpha1
+  namespaced: true
+  path: api/logminer/v1alpha1
+  controller: true
 version: "3"

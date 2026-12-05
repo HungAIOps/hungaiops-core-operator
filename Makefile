@@ -10,7 +10,7 @@ generate:
 	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt" paths="./..."
 
 manifests:
-	$(CONTROLLER_GEN) crd rbac:roleName=rca-operator-manager-role webhook paths="./..." output:crd:artifacts:config=config/crd/bases output:rbac:artifacts:config=config/rbac
+	$(CONTROLLER_GEN) crd:allowDangerousTypes=true rbac:roleName=rca-operator-manager-role webhook paths="./..." output:crd:artifacts:config=config/crd/bases output:rbac:artifacts:config=config/rbac
 
 fmt:
 	gofmt -w $$(find . -name '*.go' -not -path './vendor/*')

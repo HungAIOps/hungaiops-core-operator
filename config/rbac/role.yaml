@@ -8,6 +8,7 @@ rules:
   - ""
   resources:
   - configmaps
+  - services
   verbs:
   - create
   - delete
@@ -27,6 +28,7 @@ rules:
   - ""
   resources:
   - pods
+  - secrets
   verbs:
   - get
   - list
@@ -38,6 +40,18 @@ rules:
   verbs:
   - get
   - list
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
   - watch
 - apiGroups:
   - logging.hungaiops.io
@@ -75,4 +89,20 @@ rules:
   resources:
   - vectortargetconfigs/finalizers
   verbs:
+  - update
+- apiGroups:
+  - logminer.hungaiops.io
+  resources:
+  - logminers
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - logminer.hungaiops.io
+  resources:
+  - logminers/status
+  verbs:
+  - get
+  - patch
   - update

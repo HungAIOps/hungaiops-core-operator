@@ -1,3 +1,4 @@
 resources:
 - logging_v1alpha1_vectortargetconfig.yaml
 - logging_v1alpha1_vectorpipeline.yaml
+- logminer_v1alpha1_logminer.yaml

@@ -1,0 +1,16 @@
+apiVersion: logminer.hungaiops.io/v1alpha1
+kind: LogMiner
+metadata:
+  name: example
+spec:
+  image: registry.example.com/log-miner:replace-me
+  kafka:
+    brokers: kafka:9092
+  redis:
+    urlSecretKeyRef:
+      name: log-miner-redis
+      key: url
+  worker:
+    replicas: 2
+  learner:
+    replicas: 1

@@ -1,3 +1,4 @@
 resources:
 - bases/logging.hungaiops.io_vectorpipelines.yaml
 - bases/logging.hungaiops.io_vectortargetconfigs.yaml
+- bases/logminer.hungaiops.io_logminers.yaml
