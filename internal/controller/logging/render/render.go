@@ -87,30 +87,6 @@ func Render(vectorConfig map[string]any, pipelines []*loggingv1alpha1.VectorPipe
 	for key, value := range vectorConfig {
 		base[key] = value
 	}
-	hasPipelineSink := false
-	for _, pipeline := range ordered {
-		if len(pipeline.Spec.Sinks) > 0 {
-			hasPipelineSink = true
-			break
-		}
-	}
-	if !hasPipelineSink {
-		if current, exists := base["sinks"]; !exists || current == nil {
-			base["sinks"] = map[string]any{}
-		}
-		if sinks, ok := base["sinks"].(map[string]any); ok {
-			copied := make(map[string]any, len(sinks)+1)
-			for key, value := range sinks {
-				copied[key] = value
-			}
-			if _, exists := copied["blackhole"]; !exists {
-				copied["blackhole"] = map[string]any{
-					"type": "blackhole", "inputs": []any{defaultSource(vectorConfig)},
-				}
-			}
-			base["sinks"] = copied
-		}
-	}
 
 	files := map[string]string{}
 	baseFile, err := marshalDeterministic(base)

@@ -3,6 +3,7 @@ package logging
 import (
 	"context"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -552,10 +553,17 @@ func configMapMounted(ds *appsv1.DaemonSet, configMapName string) bool {
 		if volume.ConfigMap != nil && volume.ConfigMap.Name == configMapName {
 			volumes[volume.Name] = true
 		}
+		if volume.Projected != nil {
+			for _, source := range volume.Projected.Sources {
+				if source.ConfigMap != nil && source.ConfigMap.Name == configMapName {
+					volumes[volume.Name] = true
+				}
+			}
+		}
 	}
 	for _, container := range ds.Spec.Template.Spec.Containers {
 		for _, mount := range container.VolumeMounts {
-			if volumes[mount.Name] && mount.MountPath == "/etc/vector" {
+			if volumes[mount.Name] && path.Clean(mount.MountPath) == "/etc/vector" {
 				return true
 			}
 		}
