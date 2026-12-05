@@ -40,7 +40,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - logging.example.io
+  - logging.hungaiops.io
   resources:
   - vectorpipelines
   verbs:
@@ -50,7 +50,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - logging.example.io
+  - logging.hungaiops.io
   resources:
   - vectorpipelines/status
   - vectortargetconfigs/status
@@ -59,7 +59,7 @@ rules:
   - patch
   - update
 - apiGroups:
-  - logging.example.io
+  - logging.hungaiops.io
   resources:
   - vectortargetconfigs
   verbs:
@@ -71,7 +71,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - logging.example.io
+  - logging.hungaiops.io
   resources:
   - vectortargetconfigs/finalizers
   verbs:

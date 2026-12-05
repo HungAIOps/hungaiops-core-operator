@@ -1,7 +1,7 @@
 # Copilot Instructions
 
 ## Workspace Overview
-This repository is a Go/Kubebuilder v4 Kubernetes operator for a modular root-cause analysis framework. It is deployed as one manager binary and one Deployment with independent controllers. The first component is Vector configuration synchronization through the `logging.example.io/v1alpha1` API.
+This repository is a Go/Kubebuilder v4 Kubernetes operator for a modular root-cause analysis framework. It is deployed as one manager binary and one Deployment with independent controllers. The first component is Vector configuration synchronization through the `logging.hungaiops.io/v1alpha1` API.
 
 Keep controller components independent. Controllers must not import or call each other; use their CRDs and status to communicate. Put genuinely shared behavior in `internal/common/`.
 

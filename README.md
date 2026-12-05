@@ -2,13 +2,11 @@
 
 RCA Operator is a modular-monolith Kubernetes operator: one manager process runs
 independent controllers, with communication between components reserved for
-their APIs and status. The initial `logging.example.io/v1alpha1` API renders
+their APIs and status. The initial `logging.hungaiops.io/v1alpha1` API renders
 `VectorPipeline` resources into configuration for Vector DaemonSets managed by
 `VectorTargetConfig`.
 
-The module and API domain currently use the reserved `example` placeholders.
-Replace `github.com/example/rca-operator` and `example.io` consistently before
-publishing or deploying this project.
+The Go module path still uses the `github.com/example/rca-operator` placeholder.
 
 ## Logging controller
 

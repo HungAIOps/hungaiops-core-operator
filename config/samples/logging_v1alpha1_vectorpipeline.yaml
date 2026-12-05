@@ -1,4 +1,4 @@
-apiVersion: logging.example.io/v1alpha1
+apiVersion: logging.hungaiops.io/v1alpha1
 kind: VectorPipeline
 metadata:
   name: application-logs
