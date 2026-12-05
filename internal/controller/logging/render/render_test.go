@@ -182,9 +182,12 @@ func TestRenderSortsByPriorityThenNamespaceAndName(t *testing.T) {
 func TestSelectorNamespacesAreAlternativeMatches(t *testing.T) {
 	condition := selectorCondition(&loggingv1alpha1.PipelineSelector{
 		Namespaces: []string{"team-a", "team-b"},
-		Labels:     map[string]string{"app": "api"},
+		Labels:     map[string]string{"app.kubernetes.io/name": "api"},
 	})
 	if !strings.Contains(condition, " || ") || !strings.Contains(condition, " && ") {
 		t.Fatalf("expected namespace alternatives combined with label matches, got %q", condition)
+	}
+	if !strings.Contains(condition, `.kubernetes.pod_labels."app.kubernetes.io/name" == "api"`) {
+		t.Fatalf("expected a quoted VRL path for the label, got %q", condition)
 	}
 }
