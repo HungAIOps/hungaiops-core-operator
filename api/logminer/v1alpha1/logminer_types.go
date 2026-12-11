@@ -22,8 +22,20 @@ type KafkaConfig struct {
 	// +kubebuilder:validation:MinLength=1
 	LearnerGroup string `json:"learnerGroup,omitempty"`
 }
+
+// +kubebuilder:validation:XValidation:rule="has(self.url) != has(self.urlSecretKeyRef)",message="specify exactly one of url or urlSecretKeyRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.passwordSecretRef) || has(self.url)",message="passwordSecretRef requires url"
+// +kubebuilder:validation:XValidation:rule="!has(self.urlSecretKeyRef) || (has(self.urlSecretKeyRef.name) && size(self.urlSecretKeyRef.name) > 0 && size(self.urlSecretKeyRef.key) > 0)",message="urlSecretKeyRef requires a name and key"
+// +kubebuilder:validation:XValidation:rule="!has(self.passwordSecretRef) || (has(self.passwordSecretRef.name) && size(self.passwordSecretRef.name) > 0 && size(self.passwordSecretRef.key) > 0)",message="passwordSecretRef requires a name and key"
 type RedisConfig struct {
-	URLSecretKeyRef corev1.SecretKeySelector `json:"urlSecretKeyRef"`
+	// URL is a redis:// or rediss:// endpoint without credentials.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^rediss?://[^/?#]+`
+	URL string `json:"url,omitempty"`
+	// URLSecretKeyRef selects a complete Redis URL from a Secret in the LogMiner namespace.
+	URLSecretKeyRef *corev1.SecretKeySelector `json:"urlSecretKeyRef,omitempty"`
+	// PasswordSecretRef selects the password for URL from a Secret in the LogMiner namespace.
+	PasswordSecretRef *corev1.SecretKeySelector `json:"passwordSecretRef,omitempty"`
 }
 type DrainConfig struct {
 	// +kubebuilder:validation:Minimum=0

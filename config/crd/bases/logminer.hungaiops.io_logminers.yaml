@@ -8356,8 +8356,9 @@ spec:
                 type: object
               redis:
                 properties:
-                  urlSecretKeyRef:
-                    description: SecretKeySelector selects a key of a Secret.
+                  passwordSecretRef:
+                    description: PasswordSecretRef selects the password for URL from
+                      a Secret in the LogMiner namespace.
                     properties:
                       key:
                         description: The key of the secret to select from.  Must be
@@ -8380,9 +8381,50 @@ spec:
                     - key
                     type: object
                     x-kubernetes-map-type: atomic
-                required:
-                - urlSecretKeyRef
+                  url:
+                    description: URL is a redis:// or rediss:// endpoint without credentials.
+                    minLength: 1
+                    pattern: ^rediss?://[^/?#]+
+                    type: string
+                  urlSecretKeyRef:
+                    description: URLSecretKeyRef selects a complete Redis URL from
+                      a Secret in the LogMiner namespace.
+                    properties:
+                      key:
+                        description: The key of the secret to select from.  Must be
+                          a valid secret key.
+                        type: string
+                      name:
+                        default: ""
+                        description: |-
+                          Name of the referent.
+                          This field is effectively required, but due to backwards compatibility is
+                          allowed to be empty. Instances of this type with an empty value here are
+                          almost certainly wrong.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                      optional:
+                        description: Specify whether the Secret or its key must be
+                          defined
+                        type: boolean
+                    required:
+                    - key
+                    type: object
+                    x-kubernetes-map-type: atomic
                 type: object
+                x-kubernetes-validations:
+                - message: specify exactly one of url or urlSecretKeyRef
+                  rule: has(self.url) != has(self.urlSecretKeyRef)
+                - message: passwordSecretRef requires url
+                  rule: '!has(self.passwordSecretRef) || has(self.url)'
+                - message: urlSecretKeyRef requires a name and key
+                  rule: '!has(self.urlSecretKeyRef) || (has(self.urlSecretKeyRef.name)
+                    && size(self.urlSecretKeyRef.name) > 0 && size(self.urlSecretKeyRef.key)
+                    > 0)'
+                - message: passwordSecretRef requires a name and key
+                  rule: '!has(self.passwordSecretRef) || (has(self.passwordSecretRef.name)
+                    && size(self.passwordSecretRef.name) > 0 && size(self.passwordSecretRef.key)
+                    > 0)'
               worker:
                 properties:
                   deployment:

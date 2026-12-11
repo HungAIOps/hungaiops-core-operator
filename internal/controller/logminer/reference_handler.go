@@ -19,7 +19,12 @@ func (r *Reconciler) references(ctx context.Context, obj client.Object) []reconc
 		match := false
 		switch obj.(type) {
 		case *corev1.Secret:
-			match = m.Spec.Redis.URLSecretKeyRef.Name == obj.GetName()
+			for _, ref := range []*corev1.SecretKeySelector{m.Spec.Redis.URLSecretKeyRef, m.Spec.Redis.PasswordSecretRef} {
+				if ref != nil && ref.Name == obj.GetName() {
+					match = true
+					break
+				}
+			}
 		case *corev1.ConfigMap:
 			match = m.Spec.Config.MaskingConfigMapKeyRef != nil && m.Spec.Config.MaskingConfigMapKeyRef.Name == obj.GetName()
 		}

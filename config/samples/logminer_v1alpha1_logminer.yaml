@@ -7,9 +7,11 @@ spec:
   kafka:
     brokers: kafka:9092
   redis:
-    urlSecretKeyRef:
-      name: log-miner-redis
-      key: url
+    url: redis://redis:6379/0
+    # For password authentication, reference a Secret in this namespace.
+    # passwordSecretRef:
+    #   name: log-miner-redis
+    #   key: password
   worker:
     replicas: 2
   learner:

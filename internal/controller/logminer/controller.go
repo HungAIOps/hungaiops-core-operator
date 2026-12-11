@@ -3,6 +3,10 @@ package logminer
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"reflect"
+	"strings"
+
 	api "github.com/example/rca-operator/api/logminer/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -12,8 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"net/url"
-	"reflect"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -32,6 +34,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=create;update
 
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	m := &api.LogMiner{}
@@ -64,23 +67,67 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := validate(m, c); err != nil {
 		return fail("InvalidConfig", err)
 	}
-	secret := &corev1.Secret{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Spec.Redis.URLSecretKeyRef.Name}, secret); err != nil {
-		if apierrors.IsNotFound(err) {
-			return fail("ReferenceNotFound", fmt.Errorf("Redis Secret not found"))
+	redis := m.Spec.Redis
+	rawURL := redis.URL
+	ref := redis.URLSecretKeyRef
+	if redis.PasswordSecretRef != nil {
+		ref = redis.PasswordSecretRef
+	}
+	secretVersion := ""
+	var secretValue []byte
+	if ref != nil {
+		secret := &corev1.Secret{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: ref.Name}, secret); err != nil {
+			if apierrors.IsNotFound(err) {
+				return fail("ReferenceNotFound", fmt.Errorf("Redis Secret not found"))
+			}
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
+		var ok bool
+		secretValue, ok = secret.Data[ref.Key]
+		if !ok {
+			return fail("ReferenceNotFound", fmt.Errorf("Redis Secret key not found"))
+		}
+		secretVersion = secret.ResourceVersion
+		if redis.URLSecretKeyRef != nil {
+			rawURL = string(secretValue)
+		}
 	}
-	raw, ok := secret.Data[m.Spec.Redis.URLSecretKeyRef.Key]
-	if !ok {
-		return fail("ReferenceNotFound", fmt.Errorf("Redis Secret key not found"))
-	}
-	u, err := url.Parse(string(raw))
+	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "redis" && u.Scheme != "rediss") || u.Host == "" {
 		return fail("InvalidConfig", fmt.Errorf("Redis URL must be a redis or rediss URL with a host"))
 	}
-	u.User = nil
 	destination := u.Scheme + "://" + u.Host + u.EscapedPath() + "?" + u.RawQuery
+	redisEnv := corev1.EnvVar{Name: "LOGMINER_REDIS_URL"}
+	var redisURLSecret *corev1.Secret
+	if redis.URLSecretKeyRef != nil {
+		redisEnv.ValueFrom = &corev1.EnvVarSource{SecretKeyRef: redis.URLSecretKeyRef.DeepCopy()}
+	} else {
+		query, err := url.ParseQuery(u.RawQuery)
+		if err != nil || u.Hostname() == "" {
+			return fail("InvalidConfig", fmt.Errorf("invalid Redis URL"))
+		}
+		if u.User != nil || query.Has("username") || query.Has("password") {
+			return fail("InvalidConfig", fmt.Errorf("Redis url must omit credentials"))
+		}
+		// Keep dollar signs literal when Kubernetes expands environment values.
+		redisEnv.Value = strings.ReplaceAll(rawURL, "$", "$$")
+		if redis.PasswordSecretRef != nil {
+			if len(secretValue) == 0 {
+				return fail("InvalidConfig", fmt.Errorf("Redis password Secret key is empty"))
+			}
+			u.User = url.UserPassword("", string(secretValue))
+			redisURLSecret = &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: name(m.Name, "redis-url"), Namespace: m.Namespace},
+				Data:       map[string][]byte{"url": []byte(u.String())},
+			}
+			redisEnv.Value = ""
+			redisEnv.ValueFrom = &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: redisURLSecret.Name},
+				Key:                  "url",
+			}}
+		}
+	}
 	data := map[string]string{}
 	mask := ""
 	if ref := m.Spec.Config.MaskingConfigMapKeyRef; ref != nil {
@@ -140,14 +187,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		role string
 		cfg  api.RoleConfig
 	}{{"worker", m.Spec.Worker}, {"learner", m.Spec.Learner}} {
-		d, e := deployment(m, pair.role, pair.cfg, hash, secret.ResourceVersion)
+		d, e := deployment(m, pair.role, pair.cfg, hash, secretVersion, redisEnv)
 		if e != nil {
 			return fail("InvalidConfig", e)
 		}
 		deps = append(deps, d)
 	}
 	// Validate all ownership before modifying any resource.
-	for _, obj := range []client.Object{cm, deps[0], deps[1], &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name(m.Name, "worker"), Namespace: m.Namespace}}, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name(m.Name, "learner"), Namespace: m.Namespace}}} {
+	objects := []client.Object{cm, deps[0], deps[1], &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name(m.Name, "worker"), Namespace: m.Namespace}}, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name(m.Name, "learner"), Namespace: m.Namespace}}}
+	if redisURLSecret != nil {
+		objects = append(objects, redisURLSecret)
+	}
+	for _, obj := range objects {
 		existing := obj.DeepCopyObject().(client.Object)
 		e := r.Get(ctx, client.ObjectKeyFromObject(obj), existing)
 		if e == nil && !metav1.IsControlledBy(existing, m) {
@@ -163,6 +214,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, err
 		}
 		original = m.DeepCopy()
+	}
+	if redisURLSecret != nil {
+		if err := r.put(ctx, m, redisURLSecret); err != nil {
+			return ctrl.Result{}, err
+		}
+		for _, d := range deps {
+			d.Spec.Template.Annotations[prefix+"secret-version"] = redisURLSecret.ResourceVersion
+		}
 	}
 	if err = r.put(ctx, m, cm); err != nil {
 		return ctrl.Result{}, err
@@ -223,5 +282,5 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	return ctrl.Result{}, nil
 }
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).For(&api.LogMiner{}).Owns(&appsv1.Deployment{}).Owns(&corev1.Service{}).Owns(&corev1.ConfigMap{}).Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.references)).Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.references)).Complete(r)
+	return ctrl.NewControllerManagedBy(mgr).For(&api.LogMiner{}).Owns(&appsv1.Deployment{}).Owns(&corev1.Service{}).Owns(&corev1.ConfigMap{}).Owns(&corev1.Secret{}).Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.references)).Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.references)).Complete(r)
 }

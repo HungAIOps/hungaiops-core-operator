@@ -34,6 +34,12 @@ func (r *Reconciler) put(ctx context.Context, owner *api.LogMiner, desired clien
 	}
 	// Compare managed fields before updating to avoid self-triggered reconcile loops.
 	switch want := desired.(type) {
+	case *corev1.Secret:
+		got := current.(*corev1.Secret)
+		if reflect.DeepEqual(want.Data, got.Data) {
+			want.ResourceVersion = got.ResourceVersion
+			return nil
+		}
 	case *corev1.ConfigMap:
 		got := current.(*corev1.ConfigMap)
 		if reflect.DeepEqual(want.Data, got.Data) && reflect.DeepEqual(want.Annotations, got.Annotations) {
@@ -60,7 +66,7 @@ func (r *Reconciler) put(ctx context.Context, owner *api.LogMiner, desired clien
 	}
 	return r.Update(ctx, desired)
 }
-func deployment(m *api.LogMiner, role string, rc api.RoleConfig, hash, secretVersion string) (*appsv1.Deployment, error) {
+func deployment(m *api.LogMiner, role string, rc api.RoleConfig, hash, secretVersion string, redisEnv corev1.EnvVar) (*appsv1.Deployment, error) {
 	labels := map[string]string{prefix + "instance": digest(m.Name)[:16], prefix + "role": role}
 	replicas := value(rc.Replicas, int32(1))
 	deadline := value(rc.Deployment.ProgressDeadlineSeconds, int32(600))
@@ -93,7 +99,7 @@ func deployment(m *api.LogMiner, role string, rc api.RoleConfig, hash, secretVer
 	if port == 0 {
 		port = 8000
 	}
-	template := corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: map[string]string{prefix + "config-hash": hash, prefix + "secret-version": secretVersion}}, Spec: corev1.PodSpec{TerminationGracePeriodSeconds: &grace, ImagePullSecrets: m.Spec.ImagePullSecrets, Volumes: []corev1.Volume{{Name: "logminer-config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: name(m.Name, "config")}}}}}, Containers: []corev1.Container{{Name: "log-miner", Image: m.Spec.Image, ImagePullPolicy: pull, Command: []string{"log-miner"}, Args: []string{"--config", "/etc/log-miner/config.yaml", "--role", role}, Env: []corev1.EnvVar{{Name: "LOGMINER_REDIS_URL", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: m.Spec.Redis.URLSecretKeyRef.DeepCopy()}}}, Ports: []corev1.ContainerPort{{Name: "metrics", ContainerPort: port}}, VolumeMounts: []corev1.VolumeMount{{Name: "logminer-config", MountPath: "/etc/log-miner", ReadOnly: true}}}}}}
+	template := corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: map[string]string{prefix + "config-hash": hash, prefix + "secret-version": secretVersion}}, Spec: corev1.PodSpec{TerminationGracePeriodSeconds: &grace, ImagePullSecrets: m.Spec.ImagePullSecrets, Volumes: []corev1.Volume{{Name: "logminer-config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: name(m.Name, "config")}}}}}, Containers: []corev1.Container{{Name: "log-miner", Image: m.Spec.Image, ImagePullPolicy: pull, Command: []string{"log-miner"}, Args: []string{"--config", "/etc/log-miner/config.yaml", "--role", role}, Env: []corev1.EnvVar{redisEnv}, Ports: []corev1.ContainerPort{{Name: "metrics", ContainerPort: port}}, VolumeMounts: []corev1.VolumeMount{{Name: "logminer-config", MountPath: "/etc/log-miner", ReadOnly: true}}}}}}
 	if rc.Deployment.PodTemplate != nil {
 		base, _ := json.Marshal(template)
 		patch, _ := json.Marshal(rc.Deployment.PodTemplate)

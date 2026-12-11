@@ -87,10 +87,30 @@ and per-pipeline validation isolation.
 The `logminer` controller manages a worker and learner Deployment and metrics
 Service from a namespaced `LogMiner` resource. See
 `config/samples/logminer_v1alpha1_logminer.yaml` and the design in
-`docs/plan/log-miner-crd-plan.md`. Create the referenced Redis Secret in the
-same namespace, with a `url` key containing a Redis URL. Kafka topics and
-Redis data are external and are not deleted with the resource. Use distinct
-Kafka topics/groups and isolated Redis storage for independent installations.
+`docs/plan/log-miner-crd-plan.md`. Kafka topics and Redis data are external and
+are not deleted with the resource. Use distinct Kafka topics/groups and isolated
+Redis storage for independent installations.
+
+Set exactly one of `spec.redis.url` and `spec.redis.urlSecretKeyRef`. For Redis
+without authentication, set `url` to an endpoint such as
+`redis://redis:6379/0`. Both `redis://` and `rediss://` are accepted.
+
+For password authentication with a separate endpoint and password, reference a
+Secret key in the LogMiner namespace.
+
+```yaml
+redis:
+  url: rediss://redis:6379/0
+  passwordSecretRef:
+    name: log-miner-redis
+    key: password
+```
+
+The operator assembles the connection URL in a LogMiner-owned Secret for both
+roles. Rotating the password rolls both Deployments while preserving the Redis
+destination. The generated Secret is retained until the LogMiner is deleted.
+To supply a complete URL from an existing Secret, use
+`urlSecretKeyRef: {name: log-miner-redis, key: url}` as the only Redis field.
 Keep the miss topic partition count fixed while processing; messages may be
 processed more than once after retries or rebalances.
 

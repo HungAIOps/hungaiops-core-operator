@@ -8,8 +8,23 @@ import (
 )
 
 func validate(m *api.LogMiner, c map[string]any) error {
-	if m.Spec.Image == "" || m.Spec.Kafka.Brokers == "" || m.Spec.Redis.URLSecretKeyRef.Name == "" || m.Spec.Redis.URLSecretKeyRef.Key == "" {
-		return fmt.Errorf("image, brokers, and Redis Secret name and key are required")
+	if m.Spec.Image == "" || m.Spec.Kafka.Brokers == "" {
+		return fmt.Errorf("image and brokers are required")
+	}
+	redis := m.Spec.Redis
+	if (redis.URL != "") == (redis.URLSecretKeyRef != nil) {
+		return fmt.Errorf("specify exactly one of Redis url or urlSecretKeyRef")
+	}
+	if redis.PasswordSecretRef != nil && redis.URL == "" {
+		return fmt.Errorf("Redis passwordSecretRef requires url")
+	}
+	for _, ref := range []*corev1.SecretKeySelector{redis.URLSecretKeyRef, redis.PasswordSecretRef} {
+		if ref != nil && (ref.Name == "" || ref.Key == "") {
+			return fmt.Errorf("Redis Secret reference requires a name and key")
+		}
+	}
+	if ref := redis.PasswordSecretRef; ref != nil && ref.Name == name(m.Name, "redis-url") {
+		return fmt.Errorf("Redis passwordSecretRef cannot select the generated Redis URL Secret")
 	}
 	if c["raw_topic"] == c["miss_topic"] || c["worker_group"] == c["learner_group"] {
 		return fmt.Errorf("topics and consumer groups must be distinct")
