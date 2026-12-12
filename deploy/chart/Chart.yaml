@@ -2,5 +2,5 @@ apiVersion: v2
 name: rca-operator-chart
 description: A modular Kubernetes operator for root-cause analysis components.
 type: application
-version: 1.0.0
+version: 1.0.1
 appVersion: "latest"

@@ -37,6 +37,24 @@ Metrics are available on port 8080 inside the pod. Set
 `metricsService.enabled=true` to create a ClusterIP service for scraping.
 The health and readiness probes use port 8081.
 
+Set `topologySpreadConstraints` to spread operator replicas across nodes or
+zones. The list is empty by default. This values override prefers spreading
+replicas across nodes for a release named `rca-operator`:
+
+```yaml
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: rca-operator-chart
+        app.kubernetes.io/instance: rca-operator
+```
+
+Set the instance label to your Helm release name and the name label to
+`nameOverride` if you use it.
+
 Create a `VectorTargetConfig` after the operator is installed and before
 installing the Vector chart. The operator creates its ConfigMap in the target
 DaemonSet's namespace, including when that DaemonSet has not been installed
